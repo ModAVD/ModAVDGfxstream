@@ -139,7 +139,7 @@ bool RingStream::takeExitRequest(const char* hardWait) {
 
 void* RingStream::allocBuffer(size_t minSize) {
     if (mWriteBuffer.size() < minSize) {
-        mWriteBuffer.resize_noinit(minSize);
+        mWriteBuffer.resize(minSize);
     }
     return mWriteBuffer.data();
 }
