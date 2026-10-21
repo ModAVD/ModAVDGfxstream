@@ -108,14 +108,21 @@ using gfxstream::host::GfxApiLogger;
 #define STREAM_BLOB_FLAG_USE_CROSS_DEVICE 4
 #define STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE 8
 
-#define VALIDATE_REQUIRED_HANDLE(parameter) \
-    validateRequiredHandle(__FUNCTION__, #parameter, parameter)
+#define VALIDATE_REQUIRED_HANDLE(parameter)                                                    \
+    do {                                                                                       \
+        VkResult validateResult = validateRequiredHandle(__FUNCTION__, #parameter, parameter); \
+        if (validateResult != VK_SUCCESS) {                                                    \
+            return validateResult;                                                             \
+        }                                                                                      \
+    } while (0)
 
 template <typename T>
-void validateRequiredHandle(const char* api_name, const char* parameter_name, T value) {
+VkResult validateRequiredHandle(const char* api_name, const char* parameter_name, T value) {
     if (value == VK_NULL_HANDLE) {
         GFXSTREAM_FATAL("Invalid required handle for %s param %s", api_name, parameter_name);
+        return VK_ERROR_VALIDATION_FAILED;
     }
+    return VK_SUCCESS;
 }
 
 #define VALIDATE_NEW_HANDLE_INFO_ENTRY(objectMap, newEntry) \
@@ -3509,6 +3516,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
+        VALIDATE_REQUIRED_HANDLE(image);
         VALIDATE_REQUIRED_HANDLE(memory);
         VkResult result = vk->vkBindImageMemory(device, image, memory, memoryOffset);
         if (result != VK_SUCCESS) {
