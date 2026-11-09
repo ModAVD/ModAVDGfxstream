@@ -8999,15 +8999,16 @@ class VkDecoderGlobalState::Impl {
             std::lock_guard<std::mutex> lock(mMutex);
             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo) {
-                cmdBufferInfo->descriptorLayout = layout;
-
                 cmdBufferInfo->allDescriptorSets.insert(pDescriptorSets,
                                                         pDescriptorSets + descriptorSetCount);
-                cmdBufferInfo->firstSet = firstSet;
-                cmdBufferInfo->currentDescriptorSets.assign(pDescriptorSets,
-                                                            pDescriptorSets + descriptorSetCount);
-                cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
-                                                     pDynamicOffsets + dynamicOffsetCount);
+                if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+                    cmdBufferInfo->descriptorLayout = layout;
+                    cmdBufferInfo->firstSet = firstSet;
+                    cmdBufferInfo->currentDescriptorSets.assign(
+                        pDescriptorSets, pDescriptorSets + descriptorSetCount);
+                    cmdBufferInfo->dynamicOffsets.assign(pDynamicOffsets,
+                                                         pDynamicOffsets + dynamicOffsetCount);
+                }
             }
         }
     }
