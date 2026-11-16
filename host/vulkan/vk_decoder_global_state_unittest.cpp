@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <future>
 #include <memory>
@@ -38,8 +39,10 @@
 #include "gfxstream/testing/TestUtils.h"
 #include "goldfish_vk_marshaling.h"
 #include "render_thread_info_vk.h"
+#include "trivial_stream.h"
 #include "vk_android_native_buffer_operations.h"
 #include "vk_common_operations.h"
+#include "vk_decoder.h"
 #include "vk_reconstruction.h"
 #include "vk_snapshot_handles.h"
 #include "vk_utils.h"
@@ -72,6 +75,8 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
             << "Failed to configure graphics test environment";
     }
 
+    virtual void adjustFeatures(gfxstream::host::FeatureSet&) {}
+
     void SetUp() override {
         mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
         ASSERT_NE(mVk, nullptr);
@@ -79,6 +84,7 @@ class VkDecoderGlobalStateTest : public ::testing::Test {
         gfxstream::host::FeatureSet features;
         features.GlDirectMem.setEnabled(true);
         features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        adjustFeatures(features);
 
         gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
         mVkEmu = VkEmulation::create(mVk, {}, features);
@@ -3500,6 +3506,141 @@ TEST_F(VkDecoderGlobalStateVirtualQueueTimelineTest,
     ASSERT_EQ(VK_SUCCESS, mState->on_vkSignalSemaphore(&mPool, kInvalidSnapshotApiCallHandle,
                                                        mBoxedDevice, &signalInfo));
     EXPECT_EQ(1, sSubmitCount.load());
+}
+
+// Decodes hand-built packets with the per-process sequence numbers turned on.
+class VkDecoderSeqnoTest : public VkDecoderGlobalStateTest {
+   protected:
+    void adjustFeatures(gfxstream::host::FeatureSet& features) override {
+        features.VulkanQueueSubmitWithCommands.setEnabled(true);
+    }
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(VkDecoderGlobalStateTest::SetUp());
+        mResources = ProcessResources::create();
+        ASSERT_NE(nullptr, mResources);
+        mSeqnoPtr = mResources->getSequenceNumberPtr();
+        ASSERT_NE(nullptr, mSeqnoPtr);
+        ASSERT_EQ(0u, mSeqnoPtr->load());
+    }
+
+    template <typename T>
+    static void append(std::vector<uint8_t>& packet, T value) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+        packet.insert(packet.end(), bytes, bytes + sizeof(value));
+    }
+
+    static std::vector<uint8_t> beginPacket(uint32_t opcode, uint32_t seqno) {
+        std::vector<uint8_t> packet;
+        append(packet, opcode);
+        append(packet, uint32_t{0});
+        append(packet, seqno);
+        return packet;
+    }
+
+    static void endPacket(std::vector<uint8_t>& packet) {
+        const uint32_t size = static_cast<uint32_t>(packet.size());
+        std::memcpy(packet.data() + 4, &size, sizeof(size));
+    }
+
+    size_t decode(std::vector<uint8_t>& packet) {
+        VkDecoder decoder;
+        TrivialStream trivialStream;
+        GfxApiLogger logger;
+        VkDecoderContext context = {
+            .processName = "seqno-test",
+            .gfxApiLogger = &logger,
+            .shouldExit = &mShouldExit,
+        };
+        return decoder.decode(packet.data(), packet.size(), &trivialStream, mResources.get(),
+                              context);
+    }
+
+    std::shared_ptr<ProcessResources> mResources;
+    std::atomic<uint32_t>* mSeqnoPtr = nullptr;
+    std::atomic<bool> mShouldExit{false};
+};
+
+TEST_F(VkDecoderSeqnoTest, WaitsWithSleepBackoffAndResumesWhenSeqnoAdvances) {
+    // seqno = 2, so the decoder waits for seqno 1.
+    std::vector<uint8_t> packet = beginPacket(OP_vkTraceAsyncGOOGLE, 2);
+    append(packet, uint64_t{77});
+    endPacket(packet);
+
+    std::atomic<uint64_t> threadCpuTimeUs{0};
+    std::promise<void> enteredDecode;
+    auto enteredFuture = enteredDecode.get_future();
+
+    auto decodeFuture = std::async(std::launch::async, [&]() -> size_t {
+        enteredDecode.set_value();
+        const size_t consumed = decode(packet);
+#if defined(__linux__)
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            threadCpuTimeUs.store(static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
+                                  static_cast<uint64_t>(ts.tv_nsec) / 1000ULL);
+        }
+#endif
+        return consumed;
+    });
+    struct ExitGuard {
+        std::atomic<bool>& flag;
+        ~ExitGuard() { flag.store(true, std::memory_order_relaxed); }
+    } exitGuard{mShouldExit};
+
+    ASSERT_EQ(std::future_status::ready, enteredFuture.wait_for(std::chrono::milliseconds(200)));
+    // Hold seqno at 0 for 30ms so the decoder enters its backoff loop.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(0u, mSeqnoPtr->load());
+
+    // Advance seqno to 1; decoder should wake up promptly, process seqno 2, and advance seqno to 2.
+    mSeqnoPtr->store(1, std::memory_order_seq_cst);
+    ASSERT_EQ(std::future_status::ready, decodeFuture.wait_for(std::chrono::milliseconds(500)));
+    EXPECT_EQ(packet.size(), decodeFuture.get());
+    EXPECT_EQ(2u, mSeqnoPtr->load());
+#if defined(__linux__)
+    // With a 100 us sleep backoff after 1000 spins, 30ms of waiting should consume well under
+    // 10ms of thread CPU time (whereas an unbounded sched_yield loop burns ~30ms of CPU time).
+    EXPECT_LT(threadCpuTimeUs.load(), 10'000ULL);
+#endif
+}
+
+TEST_F(VkDecoderSeqnoTest, PipelineCreationReleasesSeqnoBeforeCallingTheDriver) {
+    createInstanceAndDevice();
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(nullptr, deviceVk);
+
+    static std::atomic<uint32_t>* sSeqnoPtr;
+    static std::vector<uint32_t> sSeqnoInDriver;
+    sSeqnoPtr = mSeqnoPtr;
+    sSeqnoInDriver.clear();
+    deviceVk->vkCreateComputePipelines =
+        [](VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*,
+           const VkAllocationCallbacks*, VkPipeline*) -> VkResult {
+        sSeqnoInDriver.push_back(sSeqnoPtr->load());
+        return VK_SUCCESS;
+    };
+    deviceVk->vkCreateGraphicsPipelines =
+        [](VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*,
+           const VkAllocationCallbacks*, VkPipeline*) -> VkResult {
+        sSeqnoInDriver.push_back(sSeqnoPtr->load());
+        return VK_SUCCESS;
+    };
+
+    uint32_t seqno = 0;
+    for (const uint32_t opcode : {OP_vkCreateComputePipelines, OP_vkCreateGraphicsPipelines}) {
+        // No create infos: only the order of the driver call and the seqno matters here.
+        std::vector<uint8_t> packet = beginPacket(opcode, ++seqno);
+        append(packet, reinterpret_cast<uint64_t>(mBoxedDevice));
+        append(packet, uint64_t{0});  // pipelineCache
+        append(packet, uint32_t{0});  // createInfoCount
+        append(packet, uint64_t{0});  // pAllocator
+        endPacket(packet);
+        EXPECT_EQ(packet.size(), decode(packet));
+        // Released once, not a second time after the driver returned.
+        EXPECT_EQ(seqno, mSeqnoPtr->load());
+    }
+    EXPECT_EQ((std::vector<uint32_t>{1, 2}), sSeqnoInDriver);
 }
 
 }  // namespace
