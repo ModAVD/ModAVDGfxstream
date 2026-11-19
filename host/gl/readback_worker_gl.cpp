@@ -44,9 +44,19 @@ ReadbackWorkerGl::ReadbackWorkerGl(std::unique_ptr<DisplaySurfaceGl> surface,
       mFlushSurface(std::move(flushSurface)) {}
 
 void ReadbackWorkerGl::init() {
+    // The context stays bound to the readback thread until deinit().
+    mContextSetUp = true;
     if (!mFlushSurface->getContextHelper()->setupContext()) {
         GFXSTREAM_ERROR("Failed to make ReadbackWorkerGl flush surface current.");
     }
+}
+
+void ReadbackWorkerGl::deinit() {
+    if (!mContextSetUp) {
+        return;
+    }
+    mFlushSurface->getContextHelper()->teardownContext();
+    mContextSetUp = false;
 }
 
 ReadbackWorkerGl::~ReadbackWorkerGl() {
