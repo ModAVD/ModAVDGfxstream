@@ -17,6 +17,14 @@
 #include <assert.h>
 #include <memory.h>
 
+#include <thread>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define GFXSTREAM_ASG_AWAKE_MM_PAUSE 1
+#endif
+
+#include "gfxstream/host/asg_awake.h"
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/stream_utils.h"
@@ -26,6 +34,26 @@
 
 namespace gfxstream {
 namespace {
+
+// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US), see asg_awake.h.
+// While spinning on an empty ring: read the clock every 32 spins and give up
+// the time slice every 1024 spins; otherwise just a CPU pause.
+constexpr uint32_t kAsgAwakeClockCheckMask = 31;
+constexpr uint32_t kAsgAwakeYieldMask = 1023;
+
+inline void AsgAwakeSpinOnce(uint32_t spins) {
+    if ((spins & kAsgAwakeYieldMask) == 0) {
+        std::this_thread::yield();  // SwitchToThread() on Windows, sched_yield() elsewhere
+        return;
+    }
+#if defined(GFXSTREAM_ASG_AWAKE_MM_PAUSE)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 struct asg_context CreateContext(const AsgConsumerCreateInfo& info) {
     struct asg_context context = asg_context_create(info.ring_storage, info.buffer, info.buffer_size);
@@ -158,7 +186,17 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     uint32_t spins = 0;
     bool inLargeXfer = true;
 
-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+    // ANDROID_EMU_ASG_AWAKE_SPIN_US: 0 keeps the stock behavior below. N > 0
+    // reports RENDERING (not CAN_CONSUME) while waiting so the guest does not
+    // ping after each write, spins up to N us on an empty ring, and does a
+    // NEED_NOTIFY + recheck handshake before sleeping.
+    const uint32_t awakeSpinUs = host::asgAwakeSpinUs();
+    const asg_host_state waitingState =
+        awakeSpinUs ? ASG_HOST_STATE_RENDERING : ASG_HOST_STATE_CAN_CONSUME;
+    uint64_t awakeSpinStartUs = 0;  // 0: not inside a spin window
+    uint32_t awakeSpins = 0;
+
+    *(mContext.host_state) = waitingState;
 
     while (count < wanted) {
 
@@ -179,7 +217,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             break;
         }
 
-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+        *(mContext.host_state) = waitingState;
 
         if (mShouldExit) {
             return nullptr;
@@ -230,6 +268,82 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
 
             if (inLargeXfer && 0 == __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
                 inLargeXfer = false;
+            }
+
+            if (awakeSpinUs) {
+                if (!awakeSpinStartUs) {
+                    awakeSpinStartUs = gfxstream::base::getHighResTimeUs();
+                    awakeSpins = 0;
+                }
+                AsgAwakeSpinOnce(++awakeSpins);
+                if (awakeSpins & kAsgAwakeClockCheckMask) {
+                    continue;
+                }
+
+                if (mShouldExit) {
+                    return nullptr;
+                }
+
+                if (mShouldExitForSnapshot && mInSnapshotOperation) {
+                    return nullptr;
+                }
+
+                if (gfxstream::base::getHighResTimeUs() - awakeSpinStartUs < awakeSpinUs) {
+                    continue;
+                }
+                // Spun N us without data. The next wait opens a new window.
+                awakeSpinStartUs = 0;
+
+                // Pre-sleep handshake. The guest bumps write_pos with a locked
+                // RMW and then loads host_state; we store NEED_NOTIFY with a
+                // seq_cst store (xchg on x86) and then load the rings. One side
+                // must see the other: either the recheck below sees the data,
+                // or the guest sees NEED_NOTIFY and pings (a queued Wakeup also
+                // survives until onUnavailableRead() receives it).
+                __atomic_store_n(&mContext.to_host->state,
+                                 static_cast<uint32_t>(ASG_HOST_STATE_NEED_NOTIFY),
+                                 __ATOMIC_SEQ_CST);
+                if (ring_buffer_available_read(mContext.to_host, 0) ||
+                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
+                                               &mContext.to_host_large_xfer.view) ||
+                    __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_SEQ_CST)) {
+                    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
+                    host::asgAwakeNoteRecheckHit();
+                    host::asgStatsMaybeLog();
+                    continue;
+                }
+
+                host::asgAwakeNoteSleep();
+                host::asgStatsMaybeLog();
+
+                bool sleeping = false;
+                do {
+                    const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
+                    switch (status) {
+                        case AsgOnUnavailableReadStatus::kContinue: {
+                            *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
+                            break;
+                        }
+                        case AsgOnUnavailableReadStatus::kExit: {
+                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
+                            mShouldExit = true;
+                            break;
+                        }
+                        case AsgOnUnavailableReadStatus::kSleep: {
+                            sleeping = true;
+                            break;
+                        }
+                        case AsgOnUnavailableReadStatus::kPauseForSnapshot: {
+                            mShouldExitForSnapshot = true;
+                            break;
+                        }
+                        case AsgOnUnavailableReadStatus::kResumeAfterSnapshot: {
+                            mShouldExitForSnapshot = false;
+                            break;
+                        }
+                    }
+                } while (sleeping);
+                continue;
             }
 
             if (++spins < maxSpins) {

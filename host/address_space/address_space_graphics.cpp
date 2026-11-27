@@ -14,17 +14,120 @@
 
 #include "gfxstream/host/address_space_graphics.h"
 
+#include <stdlib.h>
+
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "gfxstream/AlignedBuf.h"
 #include "gfxstream/host/address_space_device.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/asg_awake.h"
 #include "gfxstream/host/sub_allocator.h"
+#include "gfxstream/system/System.h"
 #include "render-utils/address_space_operations.h"
 
 namespace gfxstream {
 namespace host {
+
+// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US / ANDROID_EMU_ASG_STATS),
+// see asg_awake.h.
+namespace {
+
+std::atomic<uint64_t> sAsgNotifyAvailableCount{0};
+std::atomic<uint64_t> sAsgAwakeSleepCount{0};
+std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
+
+constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
+constexpr unsigned long kAsgAwakeSpinUsMax = 1000000UL;
+
+uint32_t readAsgAwakeSpinUs() {
+    const std::string value =
+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
+    if (value.empty()) {
+        return 0;
+    }
+    char* end = nullptr;
+    unsigned long parsed = strtoul(value.c_str(), &end, 10);
+    if (end == value.c_str()) {
+        return 0;
+    }
+    if (parsed > kAsgAwakeSpinUsMax) {
+        parsed = kAsgAwakeSpinUsMax;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+bool asgStatsEnabled() {
+    static const bool sEnabled =
+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_STATS") == "1";
+    return sEnabled;
+}
+
+}  // namespace
+
+uint32_t asgAwakeSpinUs() {
+    static const uint32_t sSpinUs = readAsgAwakeSpinUs();
+    return sSpinUs;
+}
+
+void asgAwakeNoteSleep() {
+    sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgAwakeNoteRecheckHit() {
+    sAsgAwakeRecheckHitCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgNoteNotifyAvailable() {
+    sAsgNotifyAvailableCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgStatsMaybeLog() {
+    if (!asgStatsEnabled()) {
+        return;
+    }
+
+    static std::atomic<uint64_t> sLastLogUs{0};
+    static std::atomic<uint64_t> sLastPings{0};
+    static std::atomic<uint64_t> sLastSleeps{0};
+    static std::atomic<uint64_t> sLastRecheckHits{0};
+
+    const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
+    uint64_t lastUs = sLastLogUs.load(std::memory_order_relaxed);
+    if (lastUs == 0) {
+        // First call opens the first window.
+        sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed);
+        return;
+    }
+    if (nowUs - lastUs < kAsgStatsIntervalUs) {
+        return;
+    }
+    // Only the thread that moves the window forward prints.
+    if (!sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const uint64_t pings = sAsgNotifyAvailableCount.load(std::memory_order_relaxed);
+    const uint64_t sleeps = sAsgAwakeSleepCount.load(std::memory_order_relaxed);
+    const uint64_t recheckHits = sAsgAwakeRecheckHitCount.load(std::memory_order_relaxed);
+    const uint64_t dPings = pings - sLastPings.exchange(pings, std::memory_order_relaxed);
+    const uint64_t dSleeps = sleeps - sLastSleeps.exchange(sleeps, std::memory_order_relaxed);
+    const uint64_t dRecheckHits =
+        recheckHits - sLastRecheckHits.exchange(recheckHits, std::memory_order_relaxed);
+    if (dPings == 0 && dSleeps == 0 && dRecheckHits == 0) {
+        return;
+    }
+
+    GFXSTREAM_INFO("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
+                   "spin_us=%u",
+                   static_cast<unsigned long long>((nowUs - lastUs) / 1000),
+                   static_cast<unsigned long long>(dPings),
+                   static_cast<unsigned long long>(dSleeps),
+                   static_cast<unsigned long long>(dRecheckHits), asgAwakeSpinUs());
+}
 
 struct AllocationCreateInfo {
     bool virtioGpu;
@@ -610,6 +713,8 @@ void AddressSpaceGraphicsContext::perform(AddressSpaceDevicePingInfo* info) {
         break;
     }
     case ASG_NOTIFY_AVAILABLE:
+        asgNoteNotifyAvailable();
+        asgStatsMaybeLog();
         mConsumerMessages.trySend(ConsumerCommand::Wakeup);
         info->metadata = 0;
         break;
