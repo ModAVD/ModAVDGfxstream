@@ -43,6 +43,12 @@ class CompressedImageInfo {
     // ASTC goes to BC3 only when every ASTC image does (ANDROID_EMU_VK_ASTC_BC3=1).
     static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
 
+    // With ANDROID_EMU_VK_ASTC_BC3=2 an image of an ASTC format is stored as BC3 or as RGBA8
+    // depending on the image, so format queries have to report only what both support. Returns
+    // the other format to intersect with (the BC3 one), or VK_FORMAT_UNDEFINED when
+    // getOutputFormatWithoutImage() is the only possible output format.
+    static VkFormat getOtherOutputFormatWithoutImage(VkFormat compFmt);
+
     // Returns the image format used to store the compressed data. Each pixel in the compressed
     // mipmaps will hold an entire compressed block.
     static VkFormat getCompressedMipmapsFormat(VkFormat compFmt);

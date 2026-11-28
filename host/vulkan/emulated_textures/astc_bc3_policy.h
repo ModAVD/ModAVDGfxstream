@@ -36,6 +36,9 @@ enum class AstcBc3Mode {
     // count. This is the behaviour of 0.43.0, kept unchanged for comparison; it is known to give
     // wrong pictures (ModAVD/ModAVD#254).
     All,
+    // 2: only images that are safe to store as BC3 are transcoded, every other ASTC image is
+    // decoded to RGBA8 as with Off. See decideAstcBc3() for the conditions.
+    ColorOnly,
 };
 
 // Why an image got the decoder it got. One value per image: the first condition that decided it.
@@ -43,6 +46,14 @@ enum class AstcBc3Reason {
     NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
     ModeOff,  // ANDROID_EMU_VK_ASTC_BC3 unset or 0
     ModeAll,  // ANDROID_EMU_VK_ASTC_BC3=1: every ASTC image
+    // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
+    Transcoded,
+    // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+    Flags,       // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+    FormatList,  // a VkImageFormatListCreateInfo in pNext
+    Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+    Tiling,      // not VK_IMAGE_TILING_OPTIMAL
+    Samples,     // more than one sample
 };
 
 // The parts of a VkImageCreateInfo the decision looks at.
@@ -67,7 +78,17 @@ struct AstcBc3Decision {
     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
 };
 
+// With ColorOnly an ASTC image is transcoded only if it is a plain sampled texture: no create
+// flags and no format list (so no views of another format, no cube / array / sparse use),
+// VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
+// attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
+// RGBA8, which only costs memory.
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
+
+// Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
+// image; with ColorOnly an image of such a format can get BC3 or RGBA8, so they have to report
+// what both support.
+bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format);
 
 // ASTC LDR formats (the ones the emulation handles).
 bool isAstcLdrSrgb(VkFormat format);
@@ -85,8 +106,8 @@ VkFormat astcOutputFormat(VkFormat format, bool bc3);
 const char* string_AstcBc3Mode(AstcBc3Mode mode);
 const char* string_AstcBc3Reason(AstcBc3Reason reason);
 
-// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off. Returns false (and sets Off) for a
-// value it does not know.
+// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off, "1" All, "2" ColorOnly. Returns false
+// (and sets Off) for a value it does not know.
 bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);
 
 }  // namespace vk

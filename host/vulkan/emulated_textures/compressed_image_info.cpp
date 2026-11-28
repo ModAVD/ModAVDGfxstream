@@ -250,6 +250,15 @@ VkFormat CompressedImageInfo::getOutputFormatWithoutImage(VkFormat compFmt) {
 }
 
 // static
+VkFormat CompressedImageInfo::getOtherOutputFormatWithoutImage(VkFormat compFmt) {
+    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
+    if (mode == AstcBc3Mode::ColorOnly && astcBc3PossibleForFormat(mode, compFmt)) {
+        return astcOutputFormat(compFmt, true);
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+// static
 VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, bool astcBc3) {
     if (gfxstream::host::vk::isAstcLdr(compFmt)) {
         return astcOutputFormat(compFmt, astcBc3);

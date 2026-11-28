@@ -1757,7 +1757,9 @@ void VkEmulation::initFeatures(Features features) {
     // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
     // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
     // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
-    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254).
+    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254):
+    //   1: every ASTC image, the 0.43.0 behaviour, kept for comparison (wrong pictures).
+    //   2: only the images that are safe to store as BC3 (decideAstcBc3), the rest RGBA8.
     {
         const std::string value =
             gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");

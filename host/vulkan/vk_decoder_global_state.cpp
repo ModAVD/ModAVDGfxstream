@@ -11066,6 +11066,18 @@ class VkDecoderGlobalState::Impl {
         pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
     }
 
+    // MAS local (ModAVD/ModAVD#254): keeps only the features `other` has as well.
+    static void intersectFormatProperties(VkFormatProperties* pFormatProp,
+                                          const VkFormatProperties& other) {
+        pFormatProp->linearTilingFeatures &= other.linearTilingFeatures;
+        pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
+        pFormatProp->bufferFeatures &= other.bufferFeatures;
+    }
+    static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
+                                          const VkFormatProperties& other) {
+        intersectFormatProperties(&pFormatProp->formatProperties, other);
+    }
+
     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
@@ -11183,6 +11195,14 @@ class VkDecoderGlobalState::Impl {
             getPhysicalDeviceFormatPropertiesFunc(
                 physicalDevice, CompressedImageInfo::getOutputFormatWithoutImage(format),
                 pFormatProperties);
+            // MAS local (ModAVD/ModAVD#254): with ANDROID_EMU_VK_ASTC_BC3=2 an image of this
+            // format can be stored as BC3 or as RGBA8; report only what both support.
+            const VkFormat other = CompressedImageInfo::getOtherOutputFormatWithoutImage(format);
+            if (other != VK_FORMAT_UNDEFINED) {
+                VkFormatProperties otherProps = {};
+                vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, other, &otherProps);
+                intersectFormatProperties(pFormatProperties, otherProps);
+            }
             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
             return;

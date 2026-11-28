@@ -121,7 +121,9 @@ TEST(AstcBc3Policy, ParseMode) {
     EXPECT_EQ(mode, AstcBc3Mode::Off);
     EXPECT_TRUE(parseAstcBc3Mode("1", &mode));
     EXPECT_EQ(mode, AstcBc3Mode::All);
-    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9"}) {
+    EXPECT_TRUE(parseAstcBc3Mode("2", &mode));
+    EXPECT_EQ(mode, AstcBc3Mode::ColorOnly);
+    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9", "02"}) {
         mode = AstcBc3Mode::All;
         EXPECT_FALSE(parseAstcBc3Mode(bad, &mode)) << bad;
         EXPECT_EQ(mode, AstcBc3Mode::Off) << bad;
@@ -156,8 +158,63 @@ TEST(AstcBc3Policy, ModeAllIsTheOldBehaviour) {
     }
 }
 
+AstcBc3Reason colorOnly(const AstcBc3ImageDesc& image) {
+    const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image);
+    EXPECT_EQ(d.bc3, d.reason == AstcBc3Reason::Transcoded);
+    return d.reason;
+}
+
+// =2 keeps everything that is not a plain sampled texture in RGBA8.
+TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
+    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+    EXPECT_EQ(colorOnly(colourTexture(f)), AstcBc3Reason::Transcoded);
+
+    auto image = colourTexture(f);
+    image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+    for (VkImageUsageFlags extra :
+         {VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+          VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT}) {
+        image = colourTexture(f);
+        image.usage |= extra;
+        EXPECT_EQ(colorOnly(image), AstcBc3Reason::Usage) << extra;
+    }
+    for (VkImageCreateFlags flag :
+         {VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+          VK_IMAGE_CREATE_SPARSE_BINDING_BIT, VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+          VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, VK_IMAGE_CREATE_ALIAS_BIT}) {
+        image = colourTexture(f);
+        image.flags = flag;
+        EXPECT_EQ(colorOnly(image), AstcBc3Reason::Flags) << flag;
+    }
+    image = colourTexture(f);
+    image.hasFormatList = true;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::FormatList);
+    image = colourTexture(f);
+    image.tiling = VK_IMAGE_TILING_LINEAR;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Tiling);
+    image = colourTexture(f);
+    image.samples = VK_SAMPLE_COUNT_4_BIT;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Samples);
+}
+
+TEST(AstcBc3Policy, PossibleForFormat) {
+    for (const auto& f : allAstcFormats()) {
+        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
+        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.srgb));
+        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.unorm));
+        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
+    }
+    for (VkFormat f : etc2EacFormats()) {
+        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::All, f));
+        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f));
+    }
+}
+
 TEST(AstcBc3Policy, Etc2AndEacAreNeverTranscoded) {
-    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All}) {
+    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
         for (VkFormat f : etc2EacFormats()) {
             const auto d = decideAstcBc3(mode, colourTexture(f));
             EXPECT_FALSE(d.bc3) << f;

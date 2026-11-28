@@ -144,8 +144,32 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
             return {false, AstcBc3Reason::ModeOff};
         case AstcBc3Mode::All:
             return {true, AstcBc3Reason::ModeAll};
+        case AstcBc3Mode::ColorOnly:
+            break;
     }
-    return {false, AstcBc3Reason::ModeOff};
+    if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
+
+    // Each condition is a reason to keep RGBA8; the first one that applies is reported.
+    if (image.flags != 0) return {false, AstcBc3Reason::Flags};
+    if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
+    constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (image.usage & ~kPlainUsage) return {false, AstcBc3Reason::Usage};
+    if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
+    if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
+    return {true, AstcBc3Reason::Transcoded};
+}
+
+bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
+    switch (mode) {
+        case AstcBc3Mode::Off:
+            return false;
+        case AstcBc3Mode::All:
+        case AstcBc3Mode::ColorOnly:
+            return isAstcLdr(format);
+    }
+    return false;
 }
 
 const char* string_AstcBc3Mode(AstcBc3Mode mode) {
@@ -154,6 +178,8 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
             return "0 (off)";
         case AstcBc3Mode::All:
             return "1 (every ASTC image, 0.43.0 behaviour)";
+        case AstcBc3Mode::ColorOnly:
+            return "2 (only images safe as BC3, the rest RGBA8)";
     }
     return "unknown";
 }
@@ -166,6 +192,18 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "ANDROID_EMU_VK_ASTC_BC3 off";
         case AstcBc3Reason::ModeAll:
             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
+        case AstcBc3Reason::Transcoded:
+            return "plain sampled texture";
+        case AstcBc3Reason::Flags:
+            return "has create flags";
+        case AstcBc3Reason::FormatList:
+            return "has a view format list";
+        case AstcBc3Reason::Usage:
+            return "usage beyond sampled and transfer";
+        case AstcBc3Reason::Tiling:
+            return "not optimal tiling";
+        case AstcBc3Reason::Samples:
+            return "multisampled";
     }
     return "unknown";
 }
@@ -177,6 +215,10 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
     }
     if (value == "1") {
         *mode = AstcBc3Mode::All;
+        return true;
+    }
+    if (value == "2") {
+        *mode = AstcBc3Mode::ColorOnly;
         return true;
     }
     *mode = AstcBc3Mode::Off;
