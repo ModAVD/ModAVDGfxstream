@@ -664,7 +664,23 @@ AddressSpaceGraphicsContext::AddressSpaceGraphicsContext(
 AddressSpaceGraphicsContext::~AddressSpaceGraphicsContext() {
     if (mCurrentConsumer) {
         mExiting = 1;
-        mConsumerMessages.send(ConsumerCommand::Exit);
+        // This runs on a vCPU thread with the global lock held, so it must
+        // not block. The channel holds 4 messages and the consumer only
+        // takes them when it is about to sleep; while it busy-waits (e.g.
+        // for the rest of a large transfer whose sender was killed) the
+        // guest's Wakeup pings can fill it, and a blocking send() would
+        // wait forever before destroy() can tell the consumer to leave.
+        // Drop the oldest queued message until Exit fits: the consumer is
+        // being destroyed, so a lost Wakeup or snapshot message no longer
+        // matters, and Exit has to be queued in case the consumer drains
+        // the channel and goes to sleep before destroy() asks it to exit.
+        ConsumerCommand dropped;
+        while (!mConsumerMessages.trySend(ConsumerCommand::Exit)) {
+            if (mConsumerMessages.isStopped()) {
+                break;
+            }
+            mConsumerMessages.tryReceive(&dropped);
+        }
         mConsumerInterface.destroy(mCurrentConsumer);
     }
 
