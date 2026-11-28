@@ -249,6 +249,18 @@ endfunction()
         gtest_main)
     discover_tests(gfxstream_backend_unittests)
 
+    # RingStream (ASG consumer reader) tests, no GPU needed########################
+    add_executable(
+        gfxstream_ring_stream_unittests
+        ring_stream_unittest.cpp)
+    target_link_libraries(
+        gfxstream_ring_stream_unittests
+        PRIVATE
+        gfxstream_backend_static
+        gfxstream_host_address_space
+        gtest_main)
+    discover_tests(gfxstream_ring_stream_unittests)
+
     # Basic opengl rendering tests##################################################
     add_executable(
         OpenglRender_unittests
