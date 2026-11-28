@@ -200,6 +200,27 @@ TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Samples);
 }
 
+// Star Rail's ASTC 4x4 3D images (and any 1D image) stay RGBA8 with =2, in every format.
+TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
+    for (const auto& f : allAstcFormats()) {
+        for (VkFormat format : {f.unorm, f.srgb}) {
+            auto image = colourTexture(format, 32, 32);
+            image.mipLevels = 1;
+            image.extent.depth = 32;
+            image.imageType = VK_IMAGE_TYPE_3D;
+            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).bc3) << format;
+            image.extent = {64, 1, 1};
+            image.imageType = VK_IMAGE_TYPE_1D;
+            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).bc3) << format;
+        }
+    }
+    auto image = colourTexture(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 32, 32);
+    image.mipLevels = 1;
+    image.extent.depth = 32;
+    image.imageType = VK_IMAGE_TYPE_3D;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::NotImage2D);
+}
+
 TEST(AstcBc3Policy, PossibleForFormat) {
     for (const auto& f : allAstcFormats()) {
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));

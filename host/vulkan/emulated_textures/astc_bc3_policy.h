@@ -49,7 +49,8 @@ enum class AstcBc3Reason {
     // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
     Transcoded,
     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
-    Flags,       // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+    NotImage2D,  // 1D or 3D image
+    Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
     FormatList,  // a VkImageFormatListCreateInfo in pNext
     Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
     Tiling,      // not VK_IMAGE_TILING_OPTIMAL
@@ -78,7 +79,9 @@ struct AstcBc3Decision {
     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
 };
 
-// With ColorOnly an ASTC image is transcoded only if it is a plain sampled texture: no create
+// With ColorOnly an ASTC image is transcoded only if it is a 2D image (the shader writes the BC3
+// image through an R32G32B32A32_UINT view, and a non-compressed view of a block-texel-view-
+// compatible image cannot be 3D; 1D cannot hold 4x4 blocks), and a plain sampled texture: no create
 // flags and no format list (so no views of another format, no cube / array / sparse use),
 // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
 // attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays

@@ -150,6 +150,16 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
     if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
 
     // Each condition is a reason to keep RGBA8; the first one that applies is reported.
+    //
+    // 3D: the decompression writes the output image through createDefaultImageView(), which for
+    // a 3D image is a VK_IMAGE_VIEW_TYPE_3D view of format R32G32B32A32_UINT on the BC3 image.
+    // A non-compressed view of a BLOCK_TEXEL_VIEW_COMPATIBLE image must not be 3D
+    // (VUID-VkImageViewCreateInfo-image-04739, from memory, not checked against the spec text),
+    // so what lands in the image is not defined. With
+    // =1, Honkai: Star Rail (which has ASTC 4x4 UNORM 3D images) got 20-40 % darker scenes and,
+    // on 11-28, solid colour patches; a 32^3 LUT encoded correctly to BC3 only darkens by 1-2 %
+    // (offline), so the content was wrong, not just lossy. 1D images cannot hold BC blocks.
+    if (image.imageType != VK_IMAGE_TYPE_2D) return {false, AstcBc3Reason::NotImage2D};
     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -194,6 +204,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
         case AstcBc3Reason::Transcoded:
             return "plain sampled texture";
+        case AstcBc3Reason::NotImage2D:
+            return "1D or 3D image";
         case AstcBc3Reason::Flags:
             return "has create flags";
         case AstcBc3Reason::FormatList:
