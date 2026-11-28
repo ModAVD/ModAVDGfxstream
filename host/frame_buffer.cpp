@@ -1794,7 +1794,11 @@ void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* o
         m_onPost[displayId].displayId = displayId;
         m_onPost[displayId].width = w;
         m_onPost[displayId].height = h;
-        m_onPost[displayId].img = new unsigned char[4 * w * h];
+        // Only the synchronous readback writes img. With the asynchronous one
+        // the frame stays in ReadbackWorkerGl's PBOs until getPixels(), and
+        // img is only passed along (and ignored), so it is not allocated:
+        // 3.7 MB at 720p (ModAVD/ModAVD#254).
+        m_onPost[displayId].img = asyncReadbackSupported() ? nullptr : new unsigned char[4 * w * h];
         m_onPost[displayId].readBgra = useBgraReadback;
         bool expectedReadbackThreadStarted = false;
         if (m_readbackThreadStarted.compare_exchange_strong(expectedReadbackThreadStarted, true)) {
