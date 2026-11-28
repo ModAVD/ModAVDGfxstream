@@ -3395,6 +3395,8 @@ class VkDecoderGlobalState::Impl {
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
             cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            // MAS local (ModAVD/ModAVD#254): BC3 / RGBA8 statistics and the per-format line.
+            cmpInfo->countInAstcBc3Stats(vk);
 
             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
                 cmpInfo->initAstcCpuDecompression(m_vk, deviceInfo->physicalDevice);
@@ -8162,6 +8164,9 @@ class VkDecoderGlobalState::Impl {
                               const VkSubmitInfoType* pSubmits, VkFence fence) {
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
+        // MAS local (ModAVD/ModAVD#254): the per-minute ASTC / BC3 line; one relaxed load when
+        // nothing changed.
+        AstcBc3Stats::get().maybeLog(GpuDecompressionPipelineManager::astcBc3Mode());
 
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;

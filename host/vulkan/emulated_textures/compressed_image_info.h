@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "emulated_textures/astc_bc3_stats.h"
 #include "emulated_textures/astc_texture.h"
 #include "emulated_textures/gpu_decompression_pipeline.h"
 #include "goldfish_vk_dispatch.h"
@@ -81,6 +82,12 @@ class CompressedImageInfo {
 
     // Creates the compressed mipmap images, that is the VkImages holding the compressed data
     void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+
+    // MAS local (ModAVD/ModAVD#254): counts this image in the ASTC / BC3 statistics until it is
+    // destroyed, and logs the first image of each (format, type, reason). Call once, for an image
+    // the guest created (not for the temporary one of a memory requirements query), after
+    // createCompressedMipmapImages().
+    void countInAstcBc3Stats(VulkanDispatch* vk);
 
     // Initializes the resources needed to perform CPU decompression of ASTC textures
     void initAstcCpuDecompression(VulkanDispatch* vk, VkPhysicalDevice physicalDevice);
@@ -176,6 +183,10 @@ class CompressedImageInfo {
     // and the dispatch are derived from these, so they are declared before mOutputFormat.
     AstcBc3Decision mAstcBc3;
     AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
+    AstcBc3StatsEntry mAstcBc3Stats;
+    // The guest's usage and flags, for the log line.
+    VkImageUsageFlags mGuestUsage = 0;
+    VkImageCreateFlags mGuestFlags = 0;
     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
     VkFormat mOutputFormat = VK_FORMAT_UNDEFINED;
     // The format that we use to store the compressed data, since the original compressed format

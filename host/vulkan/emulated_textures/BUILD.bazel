@@ -17,6 +17,7 @@ cc_library(
     ],
     hdrs = [
         "astc_bc3_policy.h",
+        "astc_bc3_stats.h",
         "astc_texture.h",
         "compressed_image_info.h",
         "gpu_decompression_pipeline.h",

@@ -233,6 +233,8 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
       mAstcBc3(decideAstcBc3(GpuDecompressionPipelineManager::astcBc3Mode(),
                              astcBc3ImageDesc(createInfo))),
       mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
+      mGuestUsage(createInfo.usage),
+      mGuestFlags(createInfo.flags),
       mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.bc3)),
       mCompressedMipmapsFormat(getCompressedMipmapsFormat(mCompressedFormat)),
       mImageType(createInfo.imageType),
@@ -440,6 +442,26 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
     MemoryDiagnostics::get().emulatedImageCreated(mStatsDecodedBytes, mStatsCompressedBytes);
 }
 
+void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
+    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
+    AstcBc3Stats& stats = AstcBc3Stats::get();
+    if (stats.firstSeen(mCompressedFormat, mImageType, mAstcBc3.reason)) {
+        GFXSTREAM_INFO(
+            "MAS: emulated texture %s %s -> %s (%s; ANDROID_EMU_VK_ASTC_BC3=%s) first image "
+            "%ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
+            string_VkFormat(mCompressedFormat), string_VkImageType(mImageType),
+            string_VkFormat(mOutputFormat), string_AstcBc3Reason(mAstcBc3.reason),
+            string_AstcBc3Mode(mode), mExtent.width, mExtent.height, mExtent.depth, mMipLevels,
+            mLayerCount, mGuestUsage, mGuestFlags);
+    }
+    if (!isAstc() || mAstcBc3Stats.counted() || mOutputImage == VK_NULL_HANDLE) return;
+    VkMemoryRequirements outputReqs = {};
+    vk->vkGetImageMemoryRequirements(mDevice, mOutputImage, &outputReqs);
+    mAstcBc3Stats = AstcBc3StatsEntry(&stats, mAstcBc3.bc3, isAstcLdrSrgb(mCompressedFormat),
+                                      mAstcBc3.reason, outputReqs.size);
+    stats.maybeLog(mode);
+}
+
 void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
                                                    VkPhysicalDevice physicalDevice) {
     mAstcTexture = std::make_unique<AstcTexture>(vk, mDevice, physicalDevice, mExtent, mBlock.width,
@@ -601,6 +623,7 @@ VkImageCopy2 CompressedImageInfo::getCompressedMipmapsImageCopy(const VkImageCop
 }
 
 void CompressedImageInfo::destroy(VulkanDispatch* vk) {
+    mAstcBc3Stats.release();
     for (const auto& image : mCompressedMipmaps) {
         vk->vkDestroyImage(mDevice, image, nullptr);
     }

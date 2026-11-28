@@ -19,7 +19,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <string>
 #include <vector>
+
+#include "emulated_textures/astc_bc3_stats.h"
 
 namespace gfxstream {
 namespace host {
@@ -360,6 +364,91 @@ TEST(AstcBc3Policy, FormatsSeenInTheGames) {
                       two.bc3 ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
                               : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM));
         }
+    }
+}
+
+AstcBc3Stats::Clock::time_point gFakeNow{};
+AstcBc3Stats::Clock::time_point fakeNow() { return gFakeNow; }
+
+std::string withoutWall(std::string line) { return line.substr(0, line.find(" wall=")); }
+
+TEST(AstcBc3Stats, CountsByPathSrgbAndReason) {
+    AstcBc3Stats stats(fakeNow);
+    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
+              "MAS: astc-bc3 mode=2 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=0/0 rgba8Unorm=0/0 "
+              "rgba8Why=-");
+    {
+        AstcBc3StatsEntry a(&stats, true, true, AstcBc3Reason::Transcoded, 1000);
+        AstcBc3StatsEntry b(&stats, true, true, AstcBc3Reason::Transcoded, 24);
+        AstcBc3StatsEntry c(&stats, false, false, AstcBc3Reason::UnormFormat, 4000);
+        AstcBc3StatsEntry d(&stats, false, true, AstcBc3Reason::MultiLayer, 600);
+        AstcBc3StatsEntry e(&stats, false, true, AstcBc3Reason::EdgeBlocks, 7);
+        EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
+                  "MAS: astc-bc3 mode=2 bc3Srgb=2/1024 bc3Unorm=0/0 rgba8Srgb=2/607 "
+                  "rgba8Unorm=1/4000 rgba8Why=unorm:1/4000,layers:1/600,edge:1/7");
+        // Moving keeps one count; the moved-from entry no longer counts.
+        AstcBc3StatsEntry moved(std::move(c));
+        EXPECT_FALSE(c.counted());
+        EXPECT_TRUE(moved.counted());
+        AstcBc3StatsEntry assigned;
+        assigned = std::move(moved);
+        EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::ColorOnly, "w")),
+                  "MAS: astc-bc3 mode=2 bc3Srgb=2/1024 bc3Unorm=0/0 rgba8Srgb=2/607 "
+                  "rgba8Unorm=1/4000 rgba8Why=unorm:1/4000,layers:1/600,edge:1/7");
+        // release() (CompressedImageInfo::destroy) and then the destructor count once.
+        d.release();
+        d.release();
+    }
+    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::All, "w")),
+              "MAS: astc-bc3 mode=1 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=0/0 rgba8Unorm=0/0 "
+              "rgba8Why=-");
+    AstcBc3StatsEntry off(&stats, false, true, AstcBc3Reason::ModeOff, 5);
+    EXPECT_EQ(withoutWall(stats.summaryLine(AstcBc3Mode::Off, "w")),
+              "MAS: astc-bc3 mode=0 bc3Srgb=0/0 bc3Unorm=0/0 rgba8Srgb=1/5 rgba8Unorm=0/0 "
+              "rgba8Why=off:1/5");
+}
+
+TEST(AstcBc3Stats, AtMostOneLineAMinuteAndOnlyAfterAChange) {
+    gFakeNow = AstcBc3Stats::Clock::time_point{} + std::chrono::hours(1);
+    AstcBc3Stats stats(fakeNow);
+    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // nothing yet
+    AstcBc3StatsEntry a(&stats, true, true, AstcBc3Reason::Transcoded, 16);
+    EXPECT_NE(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // the first change: at once
+    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // no change since
+    AstcBc3StatsEntry b(&stats, true, true, AstcBc3Reason::Transcoded, 16);
+    gFakeNow += std::chrono::seconds(59);
+    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // changed, but not a minute yet
+    gFakeNow += std::chrono::seconds(1);
+    const std::string line = stats.takeLine(AstcBc3Mode::ColorOnly);
+    EXPECT_NE(line.find("bc3Srgb=2/32 "), std::string::npos) << line;
+    EXPECT_NE(line.find(" wall=20"), std::string::npos) << line;
+    gFakeNow += std::chrono::minutes(5);
+    EXPECT_EQ(stats.takeLine(AstcBc3Mode::ColorOnly), "");  // nothing changed for 5 minutes
+    b.release();
+    EXPECT_NE(stats.takeLine(AstcBc3Mode::ColorOnly).find("bc3Srgb=1/16 "), std::string::npos);
+}
+
+TEST(AstcBc3Stats, FirstSeenOncePerFormatTypeAndReason) {
+    AstcBc3Stats stats(fakeNow);
+    const VkFormat f = VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
+    EXPECT_FALSE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::Transcoded));
+    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_2D, AstcBc3Reason::MultiLayer));
+    EXPECT_TRUE(stats.firstSeen(f, VK_IMAGE_TYPE_3D, AstcBc3Reason::NotImage2D));
+    EXPECT_TRUE(stats.firstSeen(VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
+                                AstcBc3Reason::UnormFormat));
+    EXPECT_FALSE(stats.firstSeen(VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
+                                 AstcBc3Reason::UnormFormat));
+}
+
+TEST(AstcBc3Stats, EveryReasonHasNames) {
+    for (int i = 0; i <= static_cast<int>(AstcBc3Reason::EdgeBlocks); ++i) {
+        const auto reason = static_cast<AstcBc3Reason>(i);
+        EXPECT_STRNE(AstcBc3Stats::shortName(reason), "unknown") << i;
+        EXPECT_STRNE(string_AstcBc3Reason(reason), "unknown") << i;
+    }
+    for (AstcBc3Mode mode : {AstcBc3Mode::Off, AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
+        EXPECT_STRNE(string_AstcBc3Mode(mode), "unknown");
     }
 }
 
