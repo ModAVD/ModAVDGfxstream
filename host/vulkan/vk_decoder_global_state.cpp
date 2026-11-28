@@ -9738,6 +9738,8 @@ class VkDecoderGlobalState::Impl {
         VulkanMemReadingStream* readStream = readstream_VkCommandBuffer(boxed_commandBuffer);
         subDecode(readStream, vk, apiCallHandle, boxed_commandBuffer, commandBuffer, dataSize,
                   pData, context);
+        // MAS local (ModAVD/ModAVD#254): subDecode() frees the pool itself.
+        readStream->accountPool();
     }
 
     void on_vkQueueFlushCommandsFromAuxMemoryGOOGLE(gfxstream::base::BumpPool* pool,
