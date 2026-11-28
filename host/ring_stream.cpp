@@ -35,7 +35,7 @@
 namespace gfxstream {
 namespace {
 
-// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US), see asg_awake.h.
+// MAS local (ANDROID_EMU_ASG_AWAKE_SPIN_US, on by default), see asg_awake.h.
 // While spinning on an empty ring: read the clock every 32 spins and give up
 // the time slice every 1024 spins; otherwise just a CPU pause.
 constexpr uint32_t kAsgAwakeClockCheckMask = 31;
@@ -204,7 +204,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     uint32_t spins = 0;
     bool inLargeXfer = true;
 
-    // ANDROID_EMU_ASG_AWAKE_SPIN_US: 0 keeps the stock behavior below. N > 0
+    // ANDROID_EMU_ASG_AWAKE_SPIN_US (default 200): 0 keeps the stock behavior below. N > 0
     // reports RENDERING (not CAN_CONSUME) while waiting so the guest does not
     // ping after each write, spins up to N us on an empty ring, and does a
     // NEED_NOTIFY + recheck handshake before sleeping.

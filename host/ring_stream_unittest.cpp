@@ -31,8 +31,9 @@
 // received Exit, the next loop pass overwrites EXIT with the waiting state
 // before it returns (existing behavior; the guest is gone by then).
 //
-// Covers both reader modes: run once as is (stock), and once with
-// ANDROID_EMU_ASG_AWAKE_SPIN_US=200 (read once per process).
+// Covers both reader modes: run once as is (awake spin, 200 us by default),
+// and once with ANDROID_EMU_ASG_AWAKE_SPIN_US=0 (stock reader). The switch is
+// read once per process.
 
 #include <gtest/gtest.h>
 
@@ -42,6 +43,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -293,8 +295,11 @@ bool FinishOrRecover(Reader* r, const char* what,
 class RingStreamTest : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
-        std::printf("[ RingStream ] ANDROID_EMU_ASG_AWAKE_SPIN_US=%u (%s reader)\n",
-                    host::asgAwakeSpinUs(), host::asgAwakeSpinUs() ? "awake spin" : "stock");
+        const char* env = std::getenv("ANDROID_EMU_ASG_AWAKE_SPIN_US");
+        const bool set = env && env[0];
+        std::printf("[ RingStream ] spin_us=%u, %s reader (ANDROID_EMU_ASG_AWAKE_SPIN_US %s%s)\n",
+                    host::asgAwakeSpinUs(), host::asgAwakeSpinUs() ? "awake spin" : "stock",
+                    set ? "= " : "not set", set ? env : "");
     }
 
     // Abandon (leak) everything if the reader thread is stuck on it.
@@ -536,6 +541,33 @@ TEST_F(RingStreamTest, DataQueuedBeforeDestroyIsStillRead) {
 
     EXPECT_EQ(kTotal, r->received());
     EXPECT_TRUE(r->patternOk());
+}
+
+// ANDROID_EMU_ASG_AWAKE_SPIN_US: not set means the default spin (on), 0 is
+// off, junk falls back to the default, large values are clamped.
+TEST(AsgAwakeSpinUs, DefaultIsOnAndZeroTurnsItOff) {
+    EXPECT_EQ(200u, host::kAsgAwakeSpinUsDefault);
+
+    bool invalid = true;
+    EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs(nullptr, &invalid));
+    EXPECT_FALSE(invalid);
+    EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs("", &invalid));
+    EXPECT_FALSE(invalid);
+
+    EXPECT_EQ(0u, host::parseAsgAwakeSpinUs("0", &invalid));
+    EXPECT_FALSE(invalid);
+    EXPECT_EQ(50u, host::parseAsgAwakeSpinUs("50", &invalid));
+    EXPECT_FALSE(invalid);
+    EXPECT_EQ(200u, host::parseAsgAwakeSpinUs("200"));
+    EXPECT_EQ(host::kAsgAwakeSpinUsMax, host::parseAsgAwakeSpinUs("1000000"));
+    EXPECT_EQ(host::kAsgAwakeSpinUsMax, host::parseAsgAwakeSpinUs("99999999999999999999"));
+
+    for (const char* junk : {"off", "-5", " 7", "+1"}) {
+        invalid = false;
+        EXPECT_EQ(host::kAsgAwakeSpinUsDefault, host::parseAsgAwakeSpinUs(junk, &invalid))
+            << junk;
+        EXPECT_TRUE(invalid) << junk;
+    }
 }
 
 }  // namespace

@@ -32,7 +32,7 @@
 namespace gfxstream {
 namespace host {
 
-// MAS local experiment (ANDROID_EMU_ASG_AWAKE_SPIN_US / ANDROID_EMU_ASG_STATS),
+// MAS local (ANDROID_EMU_ASG_AWAKE_SPIN_US, on by default / ANDROID_EMU_ASG_STATS),
 // see asg_awake.h.
 namespace {
 
@@ -41,23 +41,25 @@ std::atomic<uint64_t> sAsgAwakeSleepCount{0};
 std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
 
 constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
-constexpr unsigned long kAsgAwakeSpinUsMax = 1000000UL;
 
 uint32_t readAsgAwakeSpinUs() {
     const std::string value =
         gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
-    if (value.empty()) {
-        return 0;
+    bool invalid = false;
+    const uint32_t spinUs = parseAsgAwakeSpinUs(value.c_str(), &invalid);
+    if (invalid) {
+        GFXSTREAM_WARNING("asg-awake: ignoring ANDROID_EMU_ASG_AWAKE_SPIN_US=%s, "
+                          "spin_us=%u (default)",
+                          value.c_str(), spinUs);
+    } else if (value.empty()) {
+        GFXSTREAM_INFO("asg-awake: spin_us=%u (default; ANDROID_EMU_ASG_AWAKE_SPIN_US=0 "
+                       "turns it off)",
+                       spinUs);
+    } else {
+        GFXSTREAM_INFO("asg-awake: spin_us=%u (ANDROID_EMU_ASG_AWAKE_SPIN_US=%s)%s", spinUs,
+                       value.c_str(), spinUs ? "" : ", off");
     }
-    char* end = nullptr;
-    unsigned long parsed = strtoul(value.c_str(), &end, 10);
-    if (end == value.c_str()) {
-        return 0;
-    }
-    if (parsed > kAsgAwakeSpinUsMax) {
-        parsed = kAsgAwakeSpinUsMax;
-    }
-    return static_cast<uint32_t>(parsed);
+    return spinUs;
 }
 
 bool asgStatsEnabled() {

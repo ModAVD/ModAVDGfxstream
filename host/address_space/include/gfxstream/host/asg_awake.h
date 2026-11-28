@@ -15,12 +15,14 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdlib.h>
 
-// MAS local experiment: keep the ASG consumer "awake" (report RENDERING while
-// it spins on an empty ring) so the guest skips ASG_NOTIFY_AVAILABLE pings.
+// MAS local: keep the ASG consumer "awake" (report RENDERING while it spins
+// on an empty ring) so the guest skips ASG_NOTIFY_AVAILABLE pings.
 //
-// ANDROID_EMU_ASG_AWAKE_SPIN_US=N (N > 0): spin up to N microseconds on an
-//   empty ring before going to sleep. Unset or 0 keeps the stock behavior.
+// ANDROID_EMU_ASG_AWAKE_SPIN_US=N: spin up to N microseconds on an empty ring
+//   before going to sleep. Not set: kAsgAwakeSpinUsDefault (on). 0 keeps the
+//   stock behavior (off).
 // ANDROID_EMU_ASG_STATS=1: log ping / sleep counters every 5 seconds
 //   (prefix "asg-awake:").
 // Both are read once per process.
@@ -28,7 +30,38 @@
 namespace gfxstream {
 namespace host {
 
-// Value of ANDROID_EMU_ASG_AWAKE_SPIN_US, 0 if unset or invalid.
+// Spin used when ANDROID_EMU_ASG_AWAKE_SPIN_US is not set.
+constexpr uint32_t kAsgAwakeSpinUsDefault = 200;
+// Larger values are clamped to this (1 s).
+constexpr uint32_t kAsgAwakeSpinUsMax = 1000000;
+
+// Turns a value of ANDROID_EMU_ASG_AWAKE_SPIN_US into the spin in
+// microseconds. nullptr or "" (not set) gives the default, "0" turns the
+// spin off, larger values are clamped to kAsgAwakeSpinUsMax. A value that
+// does not start with a digit gives the default and *invalid = true.
+inline uint32_t parseAsgAwakeSpinUs(const char* value, bool* invalid = nullptr) {
+    if (invalid) {
+        *invalid = false;
+    }
+    if (value == nullptr || value[0] == '\0') {
+        return kAsgAwakeSpinUsDefault;
+    }
+    if (value[0] < '0' || value[0] > '9') {
+        if (invalid) {
+            *invalid = true;
+        }
+        return kAsgAwakeSpinUsDefault;
+    }
+    const unsigned long long parsed = strtoull(value, nullptr, 10);
+    if (parsed > kAsgAwakeSpinUsMax) {
+        return kAsgAwakeSpinUsMax;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+// The spin in microseconds from ANDROID_EMU_ASG_AWAKE_SPIN_US
+// (parseAsgAwakeSpinUs()); 0 means off. Read once per process, and the value
+// is logged once ("asg-awake: spin_us=...").
 uint32_t asgAwakeSpinUs();
 
 // The consumer really blocked in onUnavailableRead().
