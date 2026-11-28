@@ -120,6 +120,23 @@ void RingStream::reloadRingConfig() {
     *mContext.ring_config = mSavedRingConfig;
 }
 
+bool RingStream::takeExitRequest(const char* hardWait) {
+    if (!mExitRequested.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // Same state as receiving kExit from onUnavailableRead().
+    *(mContext.host_state) = ASG_HOST_STATE_EXIT;
+    mShouldExit = true;
+    if (hardWait && !mExitRequestLogged) {
+        mExitRequestLogged = true;
+        GFXSTREAM_WARNING("RingStream: exit requested while %s (transfer_size %u); leaving",
+                          hardWait,
+                          __atomic_load_n(&mContext.ring_config->transfer_size,
+                                          __ATOMIC_ACQUIRE));
+    }
+    return true;
+}
+
 void* RingStream::allocBuffer(size_t minSize) {
     if (mWriteBuffer.size() < minSize) {
         mWriteBuffer.resize_noinit(minSize);
@@ -142,7 +159,8 @@ int RingStream::commitBuffer(size_t size) {
 
         // Check if the guest process crashed.
         if (!avail) {
-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
+            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
+                takeExitRequest("waiting for the guest to drain from_host")) {
                 return sent;
             } else {
                 ring_buffer_yield();
@@ -263,6 +281,12 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             }
         } else {
             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
+                // Busy wait for the rest of a large transfer. If the sender
+                // was killed, this never ends on its own and never reaches
+                // onUnavailableRead(), so it has to look at requestExit().
+                if (takeExitRequest("waiting for the rest of a large transfer")) {
+                    return nullptr;
+                }
                 continue;
             }
 
@@ -280,7 +304,11 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                     continue;
                 }
 
-                if (mShouldExit) {
+                // Every 32 spins. This also covers the pre-sleep recheck
+                // below: a hit there (data, or only a stale transfer_size
+                // whose sender was killed) opens a new spin window, which
+                // comes back here within 32 spins.
+                if (mShouldExit || takeExitRequest(nullptr)) {
                     return nullptr;
                 }
 
@@ -353,7 +381,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 spins = 0;
             }
 
-            if (mShouldExit) {
+            if (mShouldExit || takeExitRequest(nullptr)) {
                 return nullptr;
             }
 
@@ -394,6 +422,15 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 } while (sleeping);
             }
             continue;
+        }
+
+        // Only the two reading branches above get here. If they made no
+        // progress (unknown transfer mode, a rejected type 1 transfer, a
+        // partial type 1 entry, large xfer bytes while transfer_size is 0),
+        // the next pass sees the same rings, so this is a wait too.
+        if (count == 0 && mReadBufferLeft == 0 &&
+            takeExitRequest("the to_host rings could not be read")) {
+            return nullptr;
         }
     }
 

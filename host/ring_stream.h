@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -46,6 +47,23 @@ class RingStream final : public IOStream {
 
     void reloadRingConfig();
 
+    // Asks the reading thread to stop waiting for the guest. Safe to call from
+    // any thread while the stream is alive; sticky (never cleared).
+    //
+    // The ASG consumer is destroyed on a vCPU thread that holds the global
+    // lock and then waits for this stream's RenderThread to finish
+    // (RenderThread::waitForFinished() calls this first). The Exit message
+    // sent before that only reaches readRaw() when it blocks in
+    // onUnavailableRead(); several waits never get there: the wait for the
+    // rest of a large transfer whose sender was killed, the awake spin and
+    // its pre-sleep recheck, an unreadable to_host ring, and commitBuffer()
+    // waiting for the guest to drain from_host. Each of them polls this flag
+    // and leaves the same way a received Exit does (host_state = EXIT,
+    // readRaw() returns nullptr), so the RenderThread finishes and the usual
+    // cleanup runs. Data that is already in the rings is still read first:
+    // the flag is only looked at where readRaw() would otherwise wait.
+    void requestExit() { mExitRequested.store(true, std::memory_order_release); }
+
   protected:
     virtual void* allocBuffer(size_t minSize) override final;
     virtual int commitBuffer(size_t size) override final;
@@ -59,6 +77,12 @@ class RingStream final : public IOStream {
     void type1Read(uint32_t available, char* begin, size_t* count, char** current, const char* ptrEnd);
     void type2Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
     void type3Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
+
+    // Called on the reading thread at a wait point. If requestExit() was
+    // called, switches to the exit state (host_state = EXIT, mShouldExit) and
+    // returns true. |hardWait| names a wait that a received Exit could not
+    // have ended; it is logged once per stream.
+    bool takeExitRequest(const char* hardWait);
 
     struct asg_context mContext;
     struct asg_ring_config mSavedRingConfig;
@@ -84,6 +108,10 @@ class RingStream final : public IOStream {
     bool mShouldExit = false;
     bool mShouldExitForSnapshot = false;
     bool mInSnapshotOperation = false;
+
+    // Set by requestExit() on another thread, read on the reading thread.
+    std::atomic<bool> mExitRequested{false};
+    bool mExitRequestLogged = false;
 };
 
 }  // namespace gfxstream

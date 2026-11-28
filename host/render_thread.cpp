@@ -252,6 +252,14 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
 
 void RenderThread::waitForFinished() {
     mDecodersShouldStop.store(true, std::memory_order_relaxed);
+    // The ASG consumer is destroyed on a vCPU thread that holds the global
+    // lock while it waits here; make sure the ring reader stops waiting for
+    // the guest (e.g. for the rest of a large transfer whose sender was
+    // killed) instead of only relying on the Exit message, which it does
+    // not read while it spins.
+    if (mRingStream) {
+        mRingStream->requestExit();
+    }
     AutoLock lock(mLock);
     while (!mFinished.load(std::memory_order_relaxed)) {
         mFinishedSignal.wait(&lock);
