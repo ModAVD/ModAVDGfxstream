@@ -78,6 +78,7 @@ public:
                 return nullptr;
             }
             mLargePtrs.push_back(largePtr);
+            mLargeBytesThisGeneration += wantedSizeRoundedUp;
             return largePtr;
         }
 
@@ -103,6 +104,7 @@ public:
             free(ptr);
         }
         mLargePtrs.clear();
+        mLargeBytesThisGeneration = 0;
         if (mNeedRealloc) {
             mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
             mNeedRealloc = false;
@@ -117,11 +119,15 @@ public:
     // Bytes of the storage the next generation bumps from.
     size_t storageBytes() const { return mStorage.size() * sizeof(uint64_t); }
     size_t largeAllocThreshold() const { return mLargeAllocThreshold; }
+    // Allocations over the threshold since the last freeAll() (statistics).
+    size_t largeAllocsThisGeneration() const { return mLargePtrs.size(); }
+    size_t largeBytesThisGeneration() const { return mLargeBytesThisGeneration; }
 
 private:
     AlignedBuf<uint64_t, 8> mStorage;
     const size_t mLargeAllocThreshold;
     std::vector<void*> mLargePtrs;
+    size_t mLargeBytesThisGeneration = 0;
     std::unordered_set<void*> mFallbackPtrs;
     size_t mAllocPos = 0;
     size_t mTotalWantedThisGeneration = 0;

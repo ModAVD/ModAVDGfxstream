@@ -19,6 +19,9 @@
 
 #include "gfxstream/host/iostream.h"
 #include "gfxstream/BumpPool.h"
+#include "gfxstream/common/logging.h"
+#include "gfxstream/threads/Thread.h"
+#include "render-utils/memory_diagnostics.h"
 
 namespace gfxstream {
 namespace host {
@@ -36,9 +39,12 @@ VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& 
     if (features.VulkanShaderFloat16Int8.enabled()) {
         mFeatureBits |= VULKAN_STREAM_FEATURE_SHADER_FLOAT16_INT8_BIT;
     }
+    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(mPool.storageBytes()));
 }
 
-VulkanStream::~VulkanStream() = default;
+VulkanStream::~VulkanStream() {
+    host::MemoryDiagnostics::get().vkPoolResized(-static_cast<int64_t>(mPool.storageBytes()));
+}
 
 void VulkanStream::setStream(IOStream* stream) { mStream = stream; }
 
@@ -156,7 +162,33 @@ void VulkanStream::commitWrite() {
     mWritePos = 0;
 }
 
-void VulkanStream::clearPool() { mPool.freeAll(); }
+// MAS local (ModAVD/ModAVD#254): counts the pool storage and allocations that
+// went past the pool, and logs (rate limited) when either is over 8 MB, with
+// the opcode of the packet that was just decoded.
+void VulkanStream::clearPool() {
+    const size_t before = mPool.storageBytes();
+    const size_t largeAllocs = mPool.largeAllocsThisGeneration();
+    const size_t largeBytes = mPool.largeBytesThisGeneration();
+    mPool.freeAll();
+    const size_t after = mPool.storageBytes();
+    if (after == before && !largeAllocs) return;
+
+    auto& diagnostics = host::MemoryDiagnostics::get();
+    diagnostics.vkPoolResized(static_cast<int64_t>(after) - static_cast<int64_t>(before));
+    for (size_t i = 0; i < largeAllocs; ++i) diagnostics.vkPoolLargeAlloc();
+    const bool bigStorage = after > before && after > host::MemoryDiagnostics::kLargeBufferBytes;
+    if (!bigStorage && !largeAllocs) return;
+    uint64_t suppressed = 0;
+    if (diagnostics.takeLargeBufferLine(&suppressed)) {
+        GFXSTREAM_INFO(
+            "MAS: vk-pool %s tid=%lu opcode=%u storage=%zu->%zu largeAllocs=%zu largeBytes=%zu "
+            "suppressed=%llu",
+            bigStorage ? "grow" : "large-alloc", gfxstream::base::getCurrentThreadId(), mOpcode,
+            before, after, largeAllocs, largeBytes, static_cast<unsigned long long>(suppressed));
+    }
+}
+
+void VulkanStream::setOpcode(uint32_t opcode) { mOpcode = opcode; }
 
 void VulkanStream::setHandleMapping(VulkanHandleMapping* mapping) {
     mCurrentHandleMapping = mapping;

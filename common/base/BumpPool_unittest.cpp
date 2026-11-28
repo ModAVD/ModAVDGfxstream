@@ -144,5 +144,19 @@ TEST(BumpPool, DefaultThreshold) {
     EXPECT_EQ(pool.largeAllocThreshold(), keepLarge ? 0u : BumpPool::kDefaultLargeAllocThreshold);
 }
 
+// The per-generation counts the statistics read before freeAll().
+TEST(BumpPool, LargeAllocCountsPerGeneration) {
+    BumpPool pool(64, 1 * kMiB);
+    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
+    ASSERT_NE(pool.alloc(2 * kMiB + 3), nullptr);
+    ASSERT_NE(pool.alloc(100), nullptr);
+    ASSERT_NE(pool.alloc(5 * kMiB), nullptr);
+    EXPECT_EQ(pool.largeAllocsThisGeneration(), 2u);
+    EXPECT_EQ(pool.largeBytesThisGeneration(), 2 * kMiB + 8 + 5 * kMiB);
+    pool.freeAll();
+    EXPECT_EQ(pool.largeAllocsThisGeneration(), 0u);
+    EXPECT_EQ(pool.largeBytesThisGeneration(), 0u);
+}
+
 }  // namespace base
 }  // namespace gfxstream

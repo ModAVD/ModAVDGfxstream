@@ -188,6 +188,11 @@ class CompressedImageInfo {
     std::vector<VkImageView> mCompressedMipmapsImageViews;
     std::vector<VkImageView> mOutputImageViews;
     bool mDecompPipelineInitialized = false;
+
+    // MAS local (ModAVD/ModAVD#254): what this image added to the memory statistics.
+    VkDeviceSize mStatsDecodedBytes = 0;
+    VkDeviceSize mStatsCompressedBytes = 0;
+    bool mStatsCounted = false;
 };
 
 }  // namespace vk

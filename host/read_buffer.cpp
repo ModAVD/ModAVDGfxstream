@@ -24,6 +24,8 @@
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/system/System.h"
+#include "gfxstream/threads/Thread.h"
+#include "render-utils/memory_diagnostics.h"
 
 namespace gfxstream {
 namespace host {
@@ -60,10 +62,12 @@ ReadBuffer::ReadBuffer(size_t bufsize, LargePackets largePackets) {
             m_keepLarge = true;
             break;
     }
+    MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(m_size));
 }
 
 ReadBuffer::~ReadBuffer() {
     free(m_buf);
+    MemoryDiagnostics::get().readBufferResized(-static_cast<int64_t>(m_size));
 }
 
 void ReadBuffer::setNeededFreeTailSize(size_t size) {
@@ -77,8 +81,28 @@ bool ReadBuffer::reallocate(size_t newSize) {
         GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
         return false;
     }
+    // One line (rate limited) when the buffer grows past, or comes back from,
+    // the large size. The unconsumed data starts with the next packet header.
+    auto& diagnostics = MemoryDiagnostics::get();
+    const bool grow = newSize > m_size;
+    if ((grow ? newSize : m_size) > MemoryDiagnostics::kLargeBufferBytes) {
+        if (grow) diagnostics.readBufferLargeGrow();
+        uint32_t opcode = 0, packetSize = 0;
+        if (m_validData >= 4) memcpy(&opcode, m_readPtr, 4);
+        if (m_validData >= 8) memcpy(&packetSize, m_readPtr + 4, 4);
+        uint64_t suppressed = 0;
+        if (diagnostics.takeLargeBufferLine(&suppressed)) {
+            GFXSTREAM_INFO(
+                "MAS: readbuf %s tid=%lu opcode=%u packetBytes=%u size=%zu->%zu valid=%zu "
+                "suppressed=%llu",
+                grow ? "grow" : "shrink", gfxstream::base::getCurrentThreadId(), opcode,
+                packetSize, m_size, newSize, m_validData,
+                static_cast<unsigned long long>(suppressed));
+        }
+    }
     memcpy(new_buf, m_readPtr, m_validData);
     free(m_buf);
+    diagnostics.readBufferResized(static_cast<int64_t>(newSize) - static_cast<int64_t>(m_size));
     m_buf = new_buf;
     m_readPtr = m_buf;
     m_size = newSize;
@@ -208,6 +232,8 @@ void ReadBuffer::onSave(gfxstream::Stream* stream) {
 void ReadBuffer::onLoad(gfxstream::Stream* stream) {
     const auto size = stream->getBe32();
     if (size > m_size) {
+        MemoryDiagnostics::get().readBufferResized(static_cast<int64_t>(size) -
+                                                   static_cast<int64_t>(m_size));
         m_size = size;
         free(m_buf);
         m_buf = (unsigned char*)malloc(m_size);

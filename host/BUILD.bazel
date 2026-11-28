@@ -40,6 +40,7 @@ cc_library(
         "include/render-utils/dma_device.h",
         "include/render-utils/gralloc_enums.h",
         "include/render-utils/logging_operations.h",
+        "include/render-utils/memory_diagnostics.h",
         "include/render-utils/readback_diagnostics.h",
         "include/render-utils/render_api.h",
         "include/render-utils/render_api_functions.h",

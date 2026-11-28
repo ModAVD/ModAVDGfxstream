@@ -57,6 +57,7 @@
 #include "gfxstream/host/tracing.h"
 #include "gfxstream/host/vm_operations.h"
 #include "gfxstream/strings.h"
+#include "render-utils/memory_diagnostics.h"
 #include "render-utils/stream.h"
 #include "render_thread_info_vk.h"
 #include "trivial_stream.h"
@@ -7218,6 +7219,9 @@ class VkDecoderGlobalState::Impl {
         memoryInfo.size = localAllocInfo.allocationSize;
         memoryInfo.device = device;
         memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
+        // MAS local (ModAVD/ModAVD#254): live guest allocations by host memory type.
+        MemoryDiagnostics::get().vkMemoryAllocated(memoryInfo.memoryIndex, memoryPropertyFlags,
+                                                   memoryInfo.size);
 
         if (importCbInfoPtr) {
             memoryInfo.boundColorBuffer = importCbInfoPtr->colorBuffer;
@@ -7301,6 +7305,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         deviceDispatch->vkFreeMemory(device, memory, nullptr);
+        MemoryDiagnostics::get().vkMemoryFreed(memoryInfo.memoryIndex, memoryInfo.size);
     }
 
     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory)

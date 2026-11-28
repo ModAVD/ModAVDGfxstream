@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "gfxstream/common/logging.h"
+#include "render-utils/memory_diagnostics.h"
 
 namespace gfxstream {
 namespace host {
@@ -396,6 +397,8 @@ class ReadbackDiagnostics {
                 static_cast<unsigned long long>(post.over[2]),
                 static_cast<unsigned long long>(post.dropped), wall.data());
         }
+        // MAS local (ModAVD/ModAVD#254): the memory counters, in the same batch.
+        MemoryDiagnostics::get().logSummary(wall.data());
         if (!snapshot->resourcesChanged) return;
         const auto& resources = snapshot->resources;
         GFXSTREAM_INFO(

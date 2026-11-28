@@ -59,6 +59,8 @@
 #include "gfxstream/system/System.h"
 #include "host/gl/context_helper.h"
 #include "render-utils/MediaNative.h"
+#include "gfxstream/host/astc_cpu_decompressor.h"
+#include "render-utils/memory_diagnostics.h"
 #include "render-utils/readback_diagnostics.h"
 #include "render_thread_info.h"
 #include "sync_thread.h"
@@ -1525,6 +1527,8 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
         [this](Post&& post) {
             return postWorkerFunc(post);
         }) {
+    // MAS local (ModAVD/ModAVD#254): live ASTC CPU decoder contexts in the per-minute memory line.
+    MemoryDiagnostics::get().setAstcContextCounter(&vk::AstcCpuDecompressor::liveContextCount);
     mDisplayActiveConfigId = 0;
     mDisplayConfigs[0] = {p_width, p_height, 160, 160};
     uint32_t displayId = 0;

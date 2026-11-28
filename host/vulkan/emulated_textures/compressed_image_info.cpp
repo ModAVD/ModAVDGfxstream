@@ -19,6 +19,7 @@
 #include "emulated_textures/shaders/decompression_shaders.h"
 #include "gfxstream/ArraySize.h"
 #include "gfxstream/common/logging.h"
+#include "render-utils/memory_diagnostics.h"
 #include "vk_format_utils.h"
 
 namespace gfxstream {
@@ -436,12 +437,20 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
     //   - mMemoryRequirements.memoryTypeBits is the intersection of all the memoryTypeBits
     // Now, compute the offsets of each mipmap image as well as the total memory size we need.
     mMipmapOffsets.resize(mMipLevels);
+    const VkDeviceSize outputSize = mMemoryRequirements.size;
     for (size_t i = 0; i < mMipLevels; ++i) {
         // This works because the alignment we request is the lcm of all alignments
         mMipmapOffsets[i] =
             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
     }
+
+    // MAS local (ModAVD/ModAVD#254): count the image in the per-minute memory line, the decoded
+    // image and the compressed blocks (with their alignment padding) apart.
+    mStatsDecodedBytes = outputSize;
+    mStatsCompressedBytes = mMemoryRequirements.size - outputSize;
+    mStatsCounted = true;
+    MemoryDiagnostics::get().emulatedImageCreated(mStatsDecodedBytes, mStatsCompressedBytes);
 }
 
 void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
@@ -616,6 +625,10 @@ void CompressedImageInfo::destroy(VulkanDispatch* vk) {
         vk->vkDestroyImageView(mDevice, imageView, nullptr);
     }
     vk->vkDestroyImage(mDevice, mOutputImage, nullptr);
+    if (mStatsCounted) {
+        MemoryDiagnostics::get().emulatedImageDestroyed(mStatsDecodedBytes, mStatsCompressedBytes);
+        mStatsCounted = false;
+    }
 }
 
 std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(

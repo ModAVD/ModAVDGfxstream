@@ -141,6 +141,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
         VulkanStream* vkStream = stream();
         VulkanMemReadingStream* vkReadStream = readStream();
         vkReadStream->setBuf((uint8_t*)(ptr + 8));
+        vkReadStream->setOpcode(opcode);  // MAS local (ModAVD/ModAVD#254), for clearPool()'s log
         uint8_t* readStreamPtr = vkReadStream->getBuf();
         uint8_t** readStreamPtrPtr = &readStreamPtr;
         vkReadStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
