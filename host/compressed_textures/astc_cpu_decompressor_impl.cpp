@@ -21,6 +21,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/astc_cpu_decompressor.h"
@@ -153,14 +154,14 @@ class AstcDecoderContextCache {
         return {value.context.get(), value.error};
     }
 
-    // Frees the entries last used |idle| or longer before |now|. Returns how many contexts were
-    // freed.
-    size_t evictIdle(Clock::time_point now, Clock::duration idle) {
-        size_t freed = 0;
+    // Takes the entries last used |idle| or longer before |now| out of the cache. Returns their
+    // contexts; the caller frees them (outside the lock).
+    std::vector<AstcencContextUniquePtr> evictIdle(Clock::time_point now, Clock::duration idle) {
+        std::vector<AstcencContextUniquePtr> freed;
         for (auto it = mContexts.begin(); it != mContexts.end();) {
             if (now - it->second.lastUse >= idle) {
                 if (it->second.context) {
-                    ++freed;
+                    freed.push_back(std::move(it->second.context));
                     --gLiveContexts;
                 }
                 it = mContexts.erase(it);
@@ -359,14 +360,26 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
     }
 
     size_t evictIdleContexts() override {
-        std::lock_guard lock(mMutex);
-        return evictIdleLocked();
+        std::vector<AstcencContextUniquePtr> idle;
+        {
+            std::lock_guard lock(mMutex);
+            idle = takeIdleLocked();
+        }
+        return release(std::move(idle));
     }
 
    private:
-    size_t evictIdleLocked() {
-        if (mKeepAll) return 0;
-        const size_t freed = mContextCache->evictIdle(mNow(), mIdleTimeout);
+    // The idle contexts, taken out of the cache under mMutex. They are freed (and logged) by
+    // release() after mMutex is unlocked, so a decompress() waiting for the lock does not also
+    // wait for astcenc_context_free() and the log line.
+    std::vector<AstcencContextUniquePtr> takeIdleLocked() {
+        if (mKeepAll) return {};
+        return mContextCache->evictIdle(mNow(), mIdleTimeout);
+    }
+
+    static size_t release(std::vector<AstcencContextUniquePtr>&& contexts) {
+        const size_t freed = contexts.size();
+        contexts.clear();
         if (freed) {
             GFXSTREAM_INFO("MAS: astc-cpu freed %zu idle context(s), %zu live", freed,
                            gLiveContexts.load());
@@ -390,7 +403,10 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
                 mEvictionCondition.wait_until(lock, deadline);
                 continue;
             }
-            evictIdleLocked();
+            auto idle = takeIdleLocked();
+            lock.unlock();
+            release(std::move(idle));
+            lock.lock();
         }
     }
 
