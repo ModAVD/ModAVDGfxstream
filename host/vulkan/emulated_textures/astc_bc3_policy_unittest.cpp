@@ -302,12 +302,74 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
     EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({16, 16, 1}, 1, {0, 0}));
 }
 
+TEST(AstcBc3Policy, ColorOnlyKeepsUnormInRgba8) {
+    for (const auto& f : allAstcFormats()) {
+        EXPECT_EQ(colorOnly(colourTexture(f.unorm)), AstcBc3Reason::UnormFormat) << f.unorm;
+        EXPECT_EQ(colorOnly(colourTexture(f.srgb)), AstcBc3Reason::Transcoded) << f.srgb;
+    }
+}
+
+// Every format / image type the 11-28 and 11-29 logs showed for Honkai: Star Rail (sr) and
+// Arknights: Endfield (ef), as the games create them (2D textures with a full mip chain), and
+// what each mode gives. ETC2 / EAC are listed because the 11-29 notes thought =1 had transcoded
+// them.
+TEST(AstcBc3Policy, FormatsSeenInTheGames) {
+    struct Case {
+        const char* seenIn;
+        VkFormat format;
+        VkImageType type;
+        bool bc3WithAll;
+        AstcBc3Reason withColorOnly;
+    };
+    const AstcBc3Reason T = AstcBc3Reason::Transcoded, U = AstcBc3Reason::UnormFormat,
+                        N = AstcBc3Reason::NotAstc, D = AstcBc3Reason::NotImage2D;
+    const Case cases[] = {
+        {"sr ef", VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
+        {"sr", VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_IMAGE_TYPE_3D, true, U},
+        {"(3D SRGB)", VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_3D, true, D},
+        {"ef", VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
+        {"ef", VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
+        {"ef", VK_FORMAT_ASTC_5x5_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
+        {"sr ef", VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
+        {"sr ef", VK_FORMAT_ASTC_6x6_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
+        {"sr", VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, true, U},
+        {"sr", VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, true, T},
+        {"sr", VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, false, N},
+        {"sr", VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, false, N},
+        {"sr", VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_IMAGE_TYPE_2D, false, N},
+        {"sr", VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, VK_IMAGE_TYPE_2D, false, N},
+    };
+    for (const auto& c : cases) {
+        auto image = colourTexture(c.format, 512, 512);
+        image.imageType = c.type;
+        if (c.type == VK_IMAGE_TYPE_3D) {
+            image.extent = {32, 32, 32};
+            image.mipLevels = 1;
+        }
+        const auto off = decideAstcBc3(AstcBc3Mode::Off, image);
+        const auto all = decideAstcBc3(AstcBc3Mode::All, image);
+        const auto two = decideAstcBc3(AstcBc3Mode::ColorOnly, image);
+        EXPECT_FALSE(off.bc3) << c.seenIn << " " << c.format;
+        EXPECT_EQ(all.bc3, c.bc3WithAll) << c.seenIn << " " << c.format;
+        EXPECT_EQ(two.reason, c.withColorOnly) << c.seenIn << " " << c.format << " " << c.type;
+        EXPECT_EQ(two.bc3, c.withColorOnly == T);
+        // The output format for each decision keeps the format's sRGB-ness.
+        if (isAstcLdr(c.format)) {
+            const bool srgb = isAstcLdrSrgb(c.format);
+            EXPECT_EQ(astcOutputFormat(c.format, two.bc3),
+                      two.bc3 ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
+                              : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM));
+        }
+    }
+}
+
 TEST(AstcBc3Policy, PossibleForFormat) {
     for (const auto& f : allAstcFormats()) {
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));
         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.srgb));
         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::All, f.unorm));
         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
+        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.unorm));
     }
     for (VkFormat f : etc2EacFormats()) {
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::All, f));

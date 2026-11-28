@@ -169,6 +169,16 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
 
     // Each condition is a reason to keep RGBA8; the first one that applies is reported.
     //
+    // UNORM: BC3 stores RGB as BC1, a line segment with 4 points per 4x4 block. Colour survives
+    // that (offline: 35-42 dB, mean brightness within 0.6 %), data with independent channels
+    // does not: terrain blend weights off by up to 0.9 at material borders, ids / layer indices
+    // in 5-bit channels (only 32 of 256 values exact), packed masks, xyz normals (10 degrees
+    // mean). With =1 the ground in Arknights: Endfield turned into grey streaks, rectangular
+    // blocks and right-angled seams, some rock got another material. Both games use a linear
+    // workflow: colour textures are SRGB, data textures UNORM (11-28 per-format logs). The
+    // create info cannot tell UNORM colour from UNORM data, so all UNORM stays RGBA8.
+    if (!isAstcLdrSrgb(image.format)) return {false, AstcBc3Reason::UnormFormat};
+    //
     // 3D: the decompression writes the output image through createDefaultImageView(), which for
     // a 3D image is a VK_IMAGE_VIEW_TYPE_3D view of format R32G32B32A32_UINT on the BC3 image.
     // A non-compressed view of a BLOCK_TEXEL_VIEW_COMPATIBLE image must not be 3D
@@ -207,8 +217,9 @@ bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
         case AstcBc3Mode::Off:
             return false;
         case AstcBc3Mode::All:
-        case AstcBc3Mode::ColorOnly:
             return isAstcLdr(format);
+        case AstcBc3Mode::ColorOnly:
+            return isAstcLdrSrgb(format);
     }
     return false;
 }
@@ -220,7 +231,7 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
         case AstcBc3Mode::All:
             return "1 (every ASTC image, 0.43.0 behaviour)";
         case AstcBc3Mode::ColorOnly:
-            return "2 (only images safe as BC3, the rest RGBA8)";
+            return "2 (only SRGB colour textures that are safe as BC3, the rest RGBA8)";
     }
     return "unknown";
 }
@@ -234,7 +245,9 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
         case AstcBc3Reason::ModeAll:
             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
         case AstcBc3Reason::Transcoded:
-            return "plain sampled texture";
+            return "SRGB colour texture, 2D, one layer, plain sampled";
+        case AstcBc3Reason::UnormFormat:
+            return "UNORM, may hold data";
         case AstcBc3Reason::NotImage2D:
             return "1D or 3D image";
         case AstcBc3Reason::MultiLayer:

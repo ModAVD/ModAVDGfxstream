@@ -49,6 +49,7 @@ enum class AstcBc3Reason {
     // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
     Transcoded,
     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+    UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
     NotImage2D,  // 1D or 3D image
     MultiLayer,  // more than one array layer (cube maps too)
     Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
@@ -81,7 +82,9 @@ struct AstcBc3Decision {
     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
 };
 
-// With ColorOnly an ASTC image is transcoded only if it is a 2D image (the shader writes the BC3
+// With ColorOnly an ASTC image is transcoded only if its format is an ASTC *_SRGB_BLOCK one (the
+// game says it holds colour; UNORM images can hold data that BC3's colour half destroys), it is
+// a 2D image (the shader writes the BC3
 // image through an R32G32B32A32_UINT view, and a non-compressed view of a block-texel-view-
 // compatible image cannot be 3D; 1D cannot hold 4x4 blocks) with one array layer (such a view
 // must have one layer unless maintenance6 is enabled, which the host does not do), and a plain
