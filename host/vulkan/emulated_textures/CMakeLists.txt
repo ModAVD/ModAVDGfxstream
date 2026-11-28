@@ -14,6 +14,7 @@
 
 add_library(
     emulated_textures
+    "astc_bc3_policy.cpp"
     "astc_texture.cpp"
     "compressed_image_info.cpp"
     "gpu_decompression_pipeline.cpp"

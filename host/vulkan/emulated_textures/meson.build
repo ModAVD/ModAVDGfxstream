@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 files_emulated_textures = files(
+  'astc_bc3_policy.cpp',
   'astc_texture.cpp',
   'compressed_image_info.cpp',
   'gpu_decompression_pipeline.cpp',

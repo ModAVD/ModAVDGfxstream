@@ -1756,10 +1756,23 @@ void VkEmulation::initFeatures(Features features) {
     mGuestRenderDoc = std::move(features.guestRenderDoc);
     // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
     // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
-    // (the emulated image keeps the raw ASTC blocks next to it either way).
-    if (gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3") == "1") {
-        GpuDecompressionPipelineManager::setAstcDecoder(AstcDecoder::NewBc3);
-        GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
+    // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
+    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254).
+    {
+        const std::string value =
+            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");
+        AstcBc3Mode mode = AstcBc3Mode::Off;
+        if (!parseAstcBc3Mode(value, &mode)) {
+            GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
+        }
+        GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
+        if (mode == AstcBc3Mode::All) {
+            // Same line as before, so that =1 runs can be compared.
+            GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
+        } else if (mode != AstcBc3Mode::Off) {
+            GFXSTREAM_INFO("MAS: GPU ASTC emulation, ANDROID_EMU_VK_ASTC_BC3=%s",
+                           string_AstcBc3Mode(mode));
+        }
     }
     mEnableYcbcrEmulation = features.enableYcbcrEmulation;
     mGuestVulkanOnly = features.guestVulkanOnly;

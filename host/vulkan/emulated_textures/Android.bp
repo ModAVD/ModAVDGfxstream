@@ -33,6 +33,7 @@ cc_library_static {
         "libgfxstream_common_base",
     ],
     srcs: [
+        "astc_bc3_policy.cpp",
         "astc_texture.cpp",
         "compressed_image_info.cpp",
         "gpu_decompression_pipeline.cpp",

@@ -3698,7 +3698,9 @@ class VkDecoderGlobalState::Impl {
         if (deviceInfo->needEmulatedDecompression(pCreateInfo->format)) {
             if (imageInfo->compressInfo && imageInfo->compressInfo->outputImage()) {
                 createInfo = *pCreateInfo;
-                createInfo.format = CompressedImageInfo::getOutputFormat(pCreateInfo->format);
+                // MAS: the image's own decision (BC3 or RGBA8 can differ per image).
+                createInfo.format =
+                    imageInfo->compressInfo->getOutputFormatForView(pCreateInfo->format);
                 needEmulatedAlpha = CompressedImageInfo::needEmulatedAlpha(pCreateInfo->format);
                 createInfo.image = imageInfo->compressInfo->outputImage();
                 pCreateInfo = &createInfo;
@@ -9051,7 +9053,8 @@ class VkDecoderGlobalState::Impl {
                                pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
             for (auto& attachment : attachments) {
                 if (needReformat && deviceInfo->needEmulatedDecompression(attachment.format)) {
-                    attachment.format = CompressedImageInfo::getOutputFormat(attachment.format);
+                    attachment.format =
+                        CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
                 }
                 attachment.initialLayout =
                     m_vkEmulation->adjustImageLayout(attachment.initialLayout);
@@ -11178,7 +11181,7 @@ class VkDecoderGlobalState::Impl {
         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
         if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
             getPhysicalDeviceFormatPropertiesFunc(
-                physicalDevice, CompressedImageInfo::getOutputFormat(format),
+                physicalDevice, CompressedImageInfo::getOutputFormatWithoutImage(format),
                 pFormatProperties);
             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);

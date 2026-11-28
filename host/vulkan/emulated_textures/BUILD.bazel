@@ -9,12 +9,14 @@ package(
 cc_library(
     name = "gfxstream_host_vulkan_emulated_textures",
     srcs = [
+        "astc_bc3_policy.cpp",
         "astc_texture.cpp",
         "compressed_image_info.cpp",
         "gpu_decompression_pipeline.cpp",
         "shaders/decompression_shaders.h",
     ],
     hdrs = [
+        "astc_bc3_policy.h",
         "astc_texture.h",
         "compressed_image_info.h",
         "gpu_decompression_pipeline.h",

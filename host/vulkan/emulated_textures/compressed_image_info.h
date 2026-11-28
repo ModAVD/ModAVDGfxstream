@@ -33,9 +33,15 @@ class CompressedImageInfo {
    public:
     // Static methods
 
-    // Returns the format that this image will be converted to, if the original format isn't
-    // natively supported by the GPU.
-    static VkFormat getOutputFormat(VkFormat compFmt);
+    // Returns the format that an image (or a view) of `compFmt` is converted to, if the original
+    // format isn't natively supported by the GPU. `astcBc3` says whether an ASTC image is
+    // transcoded to BC3 (MAS, see astc_bc3_policy.h); it is ignored for ETC2 / EAC. For a view on
+    // an existing image use getOutputFormatForView(), which uses that image's decision.
+    static VkFormat getOutputFormat(VkFormat compFmt, bool astcBc3);
+
+    // The same, where there is no image to ask: format queries and render pass attachments.
+    // ASTC goes to BC3 only when every ASTC image does (ANDROID_EMU_VK_ASTC_BC3=1).
+    static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
 
     // Returns the image format used to store the compressed data. Each pixel in the compressed
     // mipmaps will hold an entire compressed block.
@@ -119,6 +125,12 @@ class CompressedImageInfo {
         return mCompressedMipmaps[level];
     }
     VkImage outputImage() { return mOutputImage; }
+    // The format of a view on the output image, for a view of `viewFormat` on the emulated image:
+    // follows this image's decision, since the output image holds BC3 or RGBA8 for all its views.
+    VkFormat getOutputFormatForView(VkFormat viewFormat) const {
+        return getOutputFormat(viewFormat, mAstcBc3.bc3);
+    }
+    const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
     void setOutputImage(VkImage image) { mOutputImage = image; }
     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
     bool successfullyDecompressedOnCpu() const {
@@ -153,6 +165,11 @@ class CompressedImageInfo {
 
     // The original compressed format of this image. E.g.: VK_FORMAT_ASTC_4x4_UNORM_BLOCK
     VkFormat mCompressedFormat = VK_FORMAT_UNDEFINED;
+    // MAS local (ModAVD/ModAVD#254): whether this (ASTC) image is transcoded to BC3, decided once
+    // from its create info, and the decoder that follows from it. The output format, the shader
+    // and the dispatch are derived from these, so they are declared before mOutputFormat.
+    AstcBc3Decision mAstcBc3;
+    AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
     VkFormat mOutputFormat = VK_FORMAT_UNDEFINED;
     // The format that we use to store the compressed data, since the original compressed format

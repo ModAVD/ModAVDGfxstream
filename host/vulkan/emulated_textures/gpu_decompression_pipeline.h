@@ -18,6 +18,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "emulated_textures/astc_bc3_policy.h"
 #include "goldfish_vk_dispatch.h"
 #include "vulkan/vulkan.h"
 
@@ -41,6 +42,10 @@ struct AstcPushConstant {
     uint32_t smallBlock;
 };
 
+enum class AstcDecoder{Old, NewRgb, NewBc3};
+
+const char* string_AstcDecoder(AstcDecoder decoder);
+
 // Holds the Vulkan resources for the GPU decompression pipeline of a given emulated texture format.
 // GpuDecompressionPipeline should be reused, use GpuDecompressionPipelineManager for that.
 class GpuDecompressionPipeline {
@@ -48,7 +53,7 @@ class GpuDecompressionPipeline {
     // Factory method. Returns null if pipeline initialization failed.
     static std::unique_ptr<GpuDecompressionPipeline> create(
         VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
-        VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
+        VkImageType imageType, AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
         VkPipelineLayout pipelineLayout);
 
     // GpuDecompressionPipeline is neither copyable nor movable.
@@ -67,7 +72,7 @@ class GpuDecompressionPipeline {
    private:
     GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
                              VkFormat compressedFormat, VkImageType imageType,
-                             VkDescriptorSetLayout descriptorSetLayout,
+                             AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
                              VkPipelineLayout pipelineLayout);
 
     // Initializes the compute shader pipeline
@@ -78,14 +83,13 @@ class GpuDecompressionPipeline {
     VkDevice mDevice;
     VkFormat mCompressedFormat;
     VkImageType mImageType;
+    AstcDecoder mAstcDecoder;  // Only used for ASTC formats
     VkDescriptorSetLayout mDescriptorSetLayout;
     VkPipelineLayout mPipelineLayout;
 
     // Member variables set by initialize()
     VkPipeline mPipeline = VK_NULL_HANDLE;
 };
-
-enum class AstcDecoder{Old, NewRgb, NewBc3};
 
 // Acts as a cache for GpuDecompressionPipeline objects
 // Currently no eviction strategy, but the maximum number of entries is bounded by the number of
@@ -95,14 +99,23 @@ class GpuDecompressionPipelineManager {
    public:
     // TODO(gregschlom) remove this once we fully remove the old decoder
     static void setAstcDecoder(AstcDecoder value);
-    static AstcDecoder astcDecoder();
+
+    // MAS local (ModAVD/ModAVD#254): set once at startup from ANDROID_EMU_VK_ASTC_BC3.
+    static void setAstcBc3Mode(AstcBc3Mode mode);
+    static AstcBc3Mode astcBc3Mode();
+
+    // The decoder of an ASTC image: NewBc3 if decideAstcBc3() said BC3 for it, the default decoder
+    // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
+    static AstcDecoder astcDecoderFor(const AstcBc3Decision& decision);
 
     GpuDecompressionPipelineManager(VulkanDispatch* vk, VkDevice device);
 
     // Returns the cached pipeline for the decompression of a given image format and type.
+    // `astcDecoder` picks the shader for ASTC formats and is ignored for the other formats.
     // If the pipeline doesn't exist yet, it will be created and initialized.
     // Returns null if initialization of the pipeline failed.
-    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType);
+    GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType,
+                                  AstcDecoder astcDecoder);
 
     // Erases everything from the cache
     void clear();
