@@ -90,6 +90,8 @@ public:
             sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
 
         if (mLargeAllocThreshold && wantedSizeRoundedUp > mLargeAllocThreshold) {
+            // Room for the entry first, so a bad_alloc cannot leak the block.
+            mLargePtrs.reserve(mLargePtrs.size() + 1);
             if (mLargePtrs.empty()) {
                 noteLargeGeneration();
             }

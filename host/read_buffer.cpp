@@ -75,11 +75,22 @@ void ReadBuffer::setNeededFreeTailSize(size_t size) {
     m_neededFreeTailSize = size;
 }
 
-bool ReadBuffer::reallocate(size_t newSize) {
+bool ReadBuffer::reallocate(size_t newSize, bool shrink) {
     assert(newSize >= m_validData);
     const auto new_buf = (unsigned char*)malloc(newSize);
     if (!new_buf) {
-        GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
+        if (!shrink) {
+            GFXSTREAM_ERROR("Failed to alloc %zu bytes for ReadBuffer\n", newSize);
+            return false;
+        }
+        // Keep using the large buffer and try again in kLargeHoldUs, instead
+        // of failing (and logging) on every getData() while memory is short.
+        if (!m_shrinkFailureLogged) {
+            m_shrinkFailureLogged = true;
+            GFXSTREAM_WARNING("MAS: readbuf cannot alloc %zu bytes to shrink to, keeping %zu",
+                              newSize, m_size);
+        }
+        m_holdUntilUs = m_nowUs() + kLargeHoldUs;
         return false;
     }
     // One line (rate limited) when the buffer grows past, or comes back from,
@@ -110,7 +121,8 @@ bool ReadBuffer::reallocate(size_t newSize) {
     return true;
 }
 
-size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead) {
+size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead, bool* normal) {
+    *normal = false;
     // The old rule: make sure we can fit at least two of the requested
     // packets into the new buffer to minimize the reallocations and
     // memmove()-ing stuff around.
@@ -123,11 +135,11 @@ size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead) {
         return doubled;
     }
     if (doubled <= kLargePacketThreshold) {
-        m_normalSize = doubled;
+        *normal = true;
         return doubled;
     }
     if (needed <= kLargePacketThreshold) {
-        m_normalSize = kLargePacketThreshold;
+        *normal = true;
         return kLargePacketThreshold;
     }
     // A large packet: just enough for it. m_normalSize stays, the buffer goes
@@ -197,7 +209,7 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
             normal = false;
         }
         // On failure the large buffer is kept and used as it is.
-        if (target && target < m_size && reallocate(target) && normal) {
+        if (target && target < m_size && reallocate(target, /*shrink=*/true) && normal) {
             m_normalSize = target;
         }
     }
@@ -213,8 +225,13 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
             memmove(m_buf, m_readPtr, m_validData);
         } else {
             // Not enough space even with moving, reallocate.
-            if (!reallocate(growSize(needed, minSizeToRead))) {
+            bool normal = false;
+            const size_t target = growSize(needed, minSizeToRead, &normal);
+            if (!reallocate(target, /*shrink=*/false)) {
                 return -1;
+            }
+            if (normal) {
+                m_normalSize = target;
             }
         }
         // We can read more now, let's request it in case all data is ready

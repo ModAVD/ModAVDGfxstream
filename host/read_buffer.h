@@ -77,9 +77,11 @@ public:
     void onSave(gfxstream::Stream* stream);
 private:
     // Moves the unconsumed data into a new buffer of |newSize| bytes.
-    bool reallocate(size_t newSize);
+    // |shrink|: giving back a large buffer (a failure is not an error).
+    bool reallocate(size_t newSize, bool shrink);
     // The size to grow to when the buffer has to hold |needed| bytes.
-    size_t growSize(size_t needed, size_t minSizeToRead);
+    // |normal| is set when that size becomes the normal size once allocated.
+    size_t growSize(size_t needed, size_t minSizeToRead, bool* normal);
     // A large packet (not seen before) is at the read pointer.
     void noteLargePacket();
     // Whether the large buffer is to be kept for now.
@@ -104,6 +106,7 @@ private:
     uint64_t m_lastLargeUs = 0;
     // Keep the large buffer until then; 0 when not holding.
     uint64_t m_holdUntilUs = 0;
+    bool m_shrinkFailureLogged = false;
 };
 
 }  // namespace host
