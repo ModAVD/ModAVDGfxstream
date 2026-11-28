@@ -25,7 +25,8 @@ add_library(
 target_link_libraries(
     gfxstream_host_compressed_textures
     PRIVATE
-    gfxstream_etc)
+    gfxstream_etc
+    gfxstream_common_logging)
 
 target_include_directories(
     gfxstream_host_compressed_textures

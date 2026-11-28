@@ -13,9 +13,16 @@
 // limitations under the License.
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <future>
+#include <optional>
+#include <thread>
 #include <unordered_map>
 
+#include "gfxstream/common/logging.h"
 #include "gfxstream/host/astc_cpu_decompressor.h"
 #include "astcenc.h"
 
@@ -25,6 +32,11 @@ namespace vk {
 namespace {
 
 constexpr uint32_t kNumThreads = 2;
+
+using Clock = std::chrono::steady_clock;
+
+// Decoder contexts alive in all caches (for the statistics).
+std::atomic<size_t> gLiveContexts{0};
 
 const astcenc_swizzle kSwizzle = {ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
 
@@ -111,21 +123,67 @@ bool isAstcDecoderAvailable() {
 // avoid having to lock and manage access between threads, we keep one cache per thread. This avoids
 // any concurrency issues, at the cost of extra memory.
 //
-// Currently, there is no eviction strategy. Each cache could grow to a maximum of ~400 MB in size
-// since they are 13 possible ASTC block sizes.
+// MAS local (ModAVD/ModAVD#254): contexts unused for a while are freed by evictIdle(). Without it
+// a cache could grow to ~400 MB, since there are 13 possible ASTC block sizes, and keep it until
+// the emulator exits (Arknights alone: 4 sizes, 130 MB).
 //
-// Thread-safety: not thread safe.
+// Thread-safety: not thread safe. The owner calls everything under one lock, and that same lock
+// is held for the whole time a context returned by get() is in use, so evictIdle() can never free
+// a context that is being used.
 class AstcDecoderContextCache {
    public:
+    ~AstcDecoderContextCache() { gLiveContexts -= contextCount(); }
+
     // Returns a context object for a given ASTC block size, along with the error code if the
     // context initialization failed.
     // In this case, the context will be null, and the status code will be non-zero.
-    std::pair<astcenc_context*, astcenc_error> get(uint32_t blockWidth, uint32_t blockHeight) {
+    // |now| becomes the last use of the context; |built| tells whether it was built just now.
+    std::pair<astcenc_context*, astcenc_error> get(uint32_t blockWidth, uint32_t blockHeight,
+                                                   Clock::time_point now, bool* built) {
         Value& value = mContexts[{blockWidth, blockHeight}];
+        *built = false;
         if (value.context == nullptr) {
             value.context = makeDecoderContext(blockWidth, blockHeight, &value.error);
+            if (value.context) {
+                *built = true;
+                ++gLiveContexts;
+            }
         }
+        value.lastUse = now;
         return {value.context.get(), value.error};
+    }
+
+    // Frees the entries last used |idle| or longer before |now|. Returns how many contexts were
+    // freed.
+    size_t evictIdle(Clock::time_point now, Clock::duration idle) {
+        size_t freed = 0;
+        for (auto it = mContexts.begin(); it != mContexts.end();) {
+            if (now - it->second.lastUse >= idle) {
+                if (it->second.context) {
+                    ++freed;
+                    --gLiveContexts;
+                }
+                it = mContexts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return freed;
+    }
+
+    // The oldest last use of any entry, if there is one.
+    std::optional<Clock::time_point> oldestUse() const {
+        std::optional<Clock::time_point> oldest;
+        for (const auto& [key, value] : mContexts) {
+            if (!oldest || value.lastUse < *oldest) oldest = value.lastUse;
+        }
+        return oldest;
+    }
+
+    size_t contextCount() const {
+        size_t count = 0;
+        for (const auto& [key, value] : mContexts) count += value.context != nullptr;
+        return count;
     }
 
    private:
@@ -142,6 +200,7 @@ class AstcDecoderContextCache {
     struct Value {
         AstcencContextUniquePtr context = nullptr;
         astcenc_error error = ASTCENC_SUCCESS;
+        Clock::time_point lastUse{};
     };
 
     // Computes the hash of a Key
@@ -207,10 +266,27 @@ class WorkerThread {
 // Performs ASTC decompression of an image on the CPU
 class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
    public:
-    AstcCpuDecompressorImpl()
-        : AstcCpuDecompressor(), mContextCache(std::make_unique<AstcDecoderContextCache>()) {}
+    explicit AstcCpuDecompressorImpl(const AstcCpuDecompressorOptions& options)
+        : AstcCpuDecompressor(),
+          mContextCache(std::make_unique<AstcDecoderContextCache>()),
+          mIdleTimeout(options.idleTimeout),
+          mKeepAll(options.keepAll),
+          mNow(options.now ? options.now : &Clock::now) {
+        if (!mKeepAll && options.backgroundEviction) {
+            mEvictionThread = std::thread(&AstcCpuDecompressorImpl::evictionMain, this);
+        }
+    }
 
     ~AstcCpuDecompressorImpl() override {
+        // Stop the eviction thread first; it needs mMutex to wake up and leave.
+        if (mEvictionThread.joinable()) {
+            {
+                std::lock_guard lock(mMutex);
+                mStopping = true;
+            }
+            mEvictionCondition.notify_one();
+            mEvictionThread.join();
+        }
         // Stop the worker threads, otherwise the process would hang upon exit.
         std::lock_guard global_lock(mMutex);
         for (auto& worker : mWorkerThreads) {
@@ -229,9 +305,20 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
                        uint8_t* output) override {
         std::array<std::future<astcenc_error>, kNumThreads> futures;
 
+        // Held until the context is no longer used: eviction takes the same lock.
         std::lock_guard global_lock(mMutex);
 
-        auto [context, context_status] = mContextCache->get(blockWidth, blockHeight);
+        const auto buildStart = Clock::now();
+        bool built = false;
+        auto [context, context_status] =
+            mContextCache->get(blockWidth, blockHeight, mNow(), &built);
+        if (built) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - buildStart)
+                                  .count();
+            GFXSTREAM_INFO("MAS: astc-cpu context %ux%u built in %.1f ms, %zu live", blockWidth,
+                           blockHeight, ms, gLiveContexts.load());
+            mEvictionCondition.notify_one();
+        }
         if (context_status != ASTCENC_SUCCESS) return context_status;
 
         astcenc_image image = {
@@ -266,18 +353,79 @@ class AstcCpuDecompressorImpl : public AstcCpuDecompressor {
         return msg ? msg : "ASTCENC_UNKNOWN_STATUS";
     }
 
+    size_t contextCount() const override {
+        std::lock_guard lock(mMutex);
+        return mContextCache->contextCount();
+    }
+
+    size_t evictIdleContexts() override {
+        std::lock_guard lock(mMutex);
+        return evictIdleLocked();
+    }
+
    private:
+    size_t evictIdleLocked() {
+        if (mKeepAll) return 0;
+        const size_t freed = mContextCache->evictIdle(mNow(), mIdleTimeout);
+        if (freed) {
+            GFXSTREAM_INFO("MAS: astc-cpu freed %zu idle context(s), %zu live", freed,
+                           gLiveContexts.load());
+        }
+        return freed;
+    }
+
+    // Sleeps until the oldest entry has been idle for the timeout, then frees what is idle.
+    // Sleeps without a timeout while the cache is empty; decompress() wakes it after building a
+    // context.
+    void evictionMain() {
+        std::unique_lock lock(mMutex);
+        while (!mStopping) {
+            const auto oldest = mContextCache->oldestUse();
+            if (!oldest) {
+                mEvictionCondition.wait(lock);
+                continue;
+            }
+            const auto deadline = *oldest + mIdleTimeout;
+            if (Clock::now() < deadline) {
+                mEvictionCondition.wait_until(lock, deadline);
+                continue;
+            }
+            evictIdleLocked();
+        }
+    }
+
     std::unique_ptr<AstcDecoderContextCache> mContextCache;
-    std::mutex mMutex;  // Locked while calling `decompress()`
+    // Locked while calling `decompress()`, and while evicting.
+    mutable std::mutex mMutex;
     std::array<WorkerThread, kNumThreads> mWorkerThreads;
+    const Clock::duration mIdleTimeout;
+    const bool mKeepAll;
+    Clock::time_point (*const mNow)();
+    std::condition_variable mEvictionCondition;
+    bool mStopping = false;
+    std::thread mEvictionThread;
 };
+
+AstcCpuDecompressorOptions globalOptions() {
+    AstcCpuDecompressorOptions options;
+    const char* keepAll = std::getenv("ANDROID_EMU_ASTC_CTX_KEEP_ALL");
+    options.keepAll = keepAll && std::strcmp(keepAll, "1") == 0;
+    return options;
+}
 
 }  // namespace
 
 AstcCpuDecompressor& AstcCpuDecompressor::get() {
-    static AstcCpuDecompressorImpl instance;
+    static AstcCpuDecompressorImpl instance(globalOptions());
     return instance;
 }
+
+std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(
+    const AstcCpuDecompressorOptions& options) {
+    return std::make_unique<AstcCpuDecompressorImpl>(options);
+}
+
+size_t AstcCpuDecompressor::liveContextCount() { return gLiveContexts.load(); }
 
 }  // namespace vk
 }  // namespace host

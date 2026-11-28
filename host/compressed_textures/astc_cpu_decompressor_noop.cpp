@@ -32,6 +32,10 @@ class AstcCpuDecompressorNoOp : public AstcCpuDecompressor {
     const char* getStatusString(int32_t statusCode) const override {
         return "ASTC CPU decomp not available";
     }
+
+    size_t contextCount() const override { return 0; }
+
+    size_t evictIdleContexts() override { return 0; }
 };
 
 }  // namespace
@@ -40,6 +44,13 @@ AstcCpuDecompressor& AstcCpuDecompressor::get() {
     static AstcCpuDecompressorNoOp instance;
     return instance;
 }
+
+std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(
+    const AstcCpuDecompressorOptions&) {
+    return std::make_unique<AstcCpuDecompressorNoOp>();
+}
+
+size_t AstcCpuDecompressor::liveContextCount() { return 0; }
 
 }  // namespace vk
 }  // namespace host
