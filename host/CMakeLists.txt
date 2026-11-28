@@ -261,6 +261,17 @@ endfunction()
         gtest_main)
     discover_tests(gfxstream_ring_stream_unittests)
 
+    # ReadBuffer growth and shrinking (ModAVD/ModAVD#254), no GPU needed###########
+    add_executable(
+        gfxstream_read_buffer_unittests
+        read_buffer_unittest.cpp)
+    target_link_libraries(
+        gfxstream_read_buffer_unittests
+        PRIVATE
+        gfxstream_backend_static
+        gtest_main)
+    discover_tests(gfxstream_read_buffer_unittests)
+
     # Basic opengl rendering tests##################################################
     add_executable(
         OpenglRender_unittests
