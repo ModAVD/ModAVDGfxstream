@@ -16,6 +16,7 @@
 
 #include "gfxstream/AlignedBuf.h"
 #include "gfxstream/Allocator.h"
+#include "gfxstream/system/System.h"
 
 #include <vector>
 #include <unordered_set>
@@ -38,11 +39,24 @@ namespace base {
 // count toward the size of the storage for the next generation. Before, one
 // 123 MB vkCreatePipelineCache initial data blob left 246 MB of storage
 // behind in the decoder's stream for the life of the render thread.
+// Large allocations that keep coming (a generation with one within
+// kLargeHoldUs of the previous such generation) keep one block, the last one,
+// for reuse by the next large allocation it fits (if it is not more than
+// twice as big); the block is freed by the first freeAll() once there has
+// been no large allocation for kLargeHoldUs. A single large allocation is
+// still freed by the next freeAll().
 // ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1 (or a threshold of 0) restores the old
 // behaviour: every allocation counts, the storage grows to twice the total.
 class BumpPool : public Allocator {
 public:
     static constexpr size_t kDefaultLargeAllocThreshold = 8 * 1024 * 1024;
+    // A generation with a large allocation within this time of the previous
+    // one keeps a block for this time after it.
+    static constexpr uint64_t kLargeHoldUs = 2 * 1000 * 1000;
+
+    // Monotonic clock in microseconds; getHighResTimeUs if null (tests pass a
+    // fake one).
+    using NowUs = uint64_t (*)();
 
     // kDefaultLargeAllocThreshold, or 0 with ANDROID_EMU_BUMPPOOL_KEEP_LARGE=1.
     static size_t defaultLargeAllocThreshold() {
@@ -54,14 +68,17 @@ public:
     }
 
     BumpPool(size_t startingBytes = 4096,
-             size_t largeAllocThreshold = defaultLargeAllocThreshold())
+             size_t largeAllocThreshold = defaultLargeAllocThreshold(),
+             NowUs nowUs = nullptr)
         : mStorage(startingBytes / sizeof(uint64_t)),
-          mLargeAllocThreshold(largeAllocThreshold) { }
+          mLargeAllocThreshold(largeAllocThreshold),
+          mNowUs(nowUs ? nowUs : &getHighResTimeUs) { }
     // All memory allocated by this pool
     // is automatically deleted when the pool
     // is deconstructed.
     ~BumpPool() {
         freeAll();
+        free(mSpare);
     }
 
     void* alloc(size_t wantedSize) override {
@@ -73,13 +90,24 @@ public:
             sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
 
         if (mLargeAllocThreshold && wantedSizeRoundedUp > mLargeAllocThreshold) {
-            void* largePtr = malloc(wantedSizeRoundedUp);
-            if (!largePtr) {
-                return nullptr;
+            if (mLargePtrs.empty()) {
+                noteLargeGeneration();
             }
-            mLargePtrs.push_back(largePtr);
+            LargeBlock block{nullptr, wantedSizeRoundedUp};
+            if (mSpare && mSpareBytes >= wantedSizeRoundedUp &&
+                mSpareBytes / 2 <= wantedSizeRoundedUp) {
+                block = {mSpare, mSpareBytes};
+                mSpare = nullptr;
+                mSpareBytes = 0;
+            } else {
+                block.ptr = malloc(wantedSizeRoundedUp);
+                if (!block.ptr) {
+                    return nullptr;
+                }
+            }
+            mLargePtrs.push_back(block);
             mLargeBytesThisGeneration += wantedSizeRoundedUp;
-            return largePtr;
+            return block.ptr;
         }
 
         if (wantedSizeRoundedUp > mStorage.size() * sizeof(uint64_t) - mAllocPos) {
@@ -100,11 +128,9 @@ public:
 
     void freeAll() {
         mAllocPos = 0;
-        for (auto ptr : mLargePtrs) {
-            free(ptr);
+        if (!mLargePtrs.empty() || mSpare) {
+            releaseLarge();
         }
-        mLargePtrs.clear();
-        mLargeBytesThisGeneration = 0;
         if (mNeedRealloc) {
             mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
             mNeedRealloc = false;
@@ -118,16 +144,70 @@ public:
 
     // Bytes of the storage the next generation bumps from.
     size_t storageBytes() const { return mStorage.size() * sizeof(uint64_t); }
+    // Bytes of the large block kept for reuse (0 if none).
+    size_t spareBytes() const { return mSpareBytes; }
+    // What the pool holds between generations: storage and kept block.
+    size_t heldBytes() const { return storageBytes() + mSpareBytes; }
     size_t largeAllocThreshold() const { return mLargeAllocThreshold; }
     // Allocations over the threshold since the last freeAll() (statistics).
     size_t largeAllocsThisGeneration() const { return mLargePtrs.size(); }
     size_t largeBytesThisGeneration() const { return mLargeBytesThisGeneration; }
 
 private:
+    struct LargeBlock {
+        void* ptr;
+        size_t bytes;
+    };
+
+    // The first large allocation of a generation.
+    void noteLargeGeneration() {
+        const uint64_t now = mNowUs();
+        if (mHaveLastLarge && now - mLastLargeUs < kLargeHoldUs) {
+            mHoldUntilUs = now + kLargeHoldUs;
+        }
+        mHaveLastLarge = true;
+        mLastLargeUs = now;
+    }
+
+    bool holdingLarge() {
+        if (!mHoldUntilUs) return false;
+        if (mNowUs() < mHoldUntilUs) return true;
+        mHoldUntilUs = 0;
+        return false;
+    }
+
+    // freeAll() for the large blocks: frees them, except that while holding
+    // the last one is kept as the spare (replacing the old spare).
+    void releaseLarge() {
+        if (holdingLarge()) {
+            if (!mLargePtrs.empty()) {
+                free(mSpare);
+                mSpare = mLargePtrs.back().ptr;
+                mSpareBytes = mLargePtrs.back().bytes;
+                mLargePtrs.pop_back();
+            }
+        } else if (mSpare) {
+            free(mSpare);
+            mSpare = nullptr;
+            mSpareBytes = 0;
+        }
+        for (const auto& block : mLargePtrs) {
+            free(block.ptr);
+        }
+        mLargePtrs.clear();
+        mLargeBytesThisGeneration = 0;
+    }
+
     AlignedBuf<uint64_t, 8> mStorage;
     const size_t mLargeAllocThreshold;
-    std::vector<void*> mLargePtrs;
+    NowUs mNowUs;
+    std::vector<LargeBlock> mLargePtrs;
     size_t mLargeBytesThisGeneration = 0;
+    void* mSpare = nullptr;
+    size_t mSpareBytes = 0;
+    bool mHaveLastLarge = false;
+    uint64_t mLastLargeUs = 0;
+    uint64_t mHoldUntilUs = 0;  // 0: not holding
     std::unordered_set<void*> mFallbackPtrs;
     size_t mAllocPos = 0;
     size_t mTotalWantedThisGeneration = 0;

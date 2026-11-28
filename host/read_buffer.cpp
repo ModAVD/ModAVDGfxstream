@@ -45,7 +45,8 @@ size_t roundUpLarge(size_t size) {
 
 }  // namespace
 
-ReadBuffer::ReadBuffer(size_t bufsize, LargePackets largePackets) {
+ReadBuffer::ReadBuffer(size_t bufsize, LargePackets largePackets, NowUs nowUs)
+    : m_nowUs(nowUs ? nowUs : &gfxstream::base::getHighResTimeUs) {
     m_size = bufsize;
     m_buf = (unsigned char*)malloc(m_size);
     m_validData = 0;
@@ -134,6 +135,22 @@ size_t ReadBuffer::growSize(size_t needed, size_t minSizeToRead) {
     return roundUpLarge(needed);
 }
 
+void ReadBuffer::noteLargePacket() {
+    const uint64_t now = m_nowUs();
+    if (m_haveLastLarge && now - m_lastLargeUs < kLargeHoldUs) {
+        m_holdUntilUs = now + kLargeHoldUs;
+    }
+    m_haveLastLarge = true;
+    m_lastLargeUs = now;
+}
+
+bool ReadBuffer::holdingLarge() {
+    if (!m_holdUntilUs) return false;
+    if (m_nowUs() < m_holdUntilUs) return true;
+    m_holdUntilUs = 0;
+    return false;
+}
+
 int ReadBuffer::getData(IOStream* stream, size_t minSize) {
     assert(stream);
     assert(minSize > m_validData);
@@ -150,13 +167,22 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
         return -1;
     }
 
-    // Give back a buffer that was grown for a large packet. Everything before
-    // m_readPtr has been consumed, so the large packet is done with as soon
-    // as the data still needed fits in the normal size. The decoders keep no
-    // pointers into the buffer across getData(): further down, this function
-    // has always moved the unconsumed data (memmove to the front, or into a
-    // new buffer), so this adds no new point where the data moves.
-    if (!m_keepLarge && m_size > m_normalSize) {
+    // A large packet at the read pointer. The decoders consume nothing while
+    // the packet at the read pointer is incomplete, so the calls for the rest
+    // of a packet that arrives in pieces do not count as packets of their own.
+    if (!m_keepLarge && needed > kLargePacketThreshold && !m_largeInProgress) {
+        m_largeInProgress = true;
+        noteLargePacket();
+    }
+
+    // Give back a buffer that was grown for a large packet, unless large
+    // packets keep coming (holdingLarge()). Everything before m_readPtr has
+    // been consumed, so the large packet is done with as soon as the data
+    // still needed fits in the normal size. Decoders must not keep pointers
+    // into the buffer once getData() is called: the unconsumed data has
+    // always been moved further down (memmove to the front, or into a new
+    // buffer), and here the old buffer is also freed.
+    if (!m_keepLarge && m_size > m_normalSize && !holdingLarge()) {
         size_t target = 0;
         bool normal = true;
         if (needed <= m_normalSize) {
@@ -221,6 +247,7 @@ void ReadBuffer::consume(size_t amount) {
     assert(amount <= m_validData);
     m_validData -= amount;
     m_readPtr += amount;
+    m_largeInProgress = false;
 }
 
 void ReadBuffer::onSave(gfxstream::Stream* stream) {

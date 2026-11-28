@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "read_buffer.h"
+#include "render-utils/memory_diagnostics.h"
 
 namespace gfxstream {
 namespace host {
@@ -32,6 +33,10 @@ namespace {
 
 constexpr size_t kDefaultSize = 128 * 1024;  // RenderThread's kStreamBufferSize
 constexpr size_t kMiB = 1024 * 1024;
+
+// Fake clock for the large-packet hold; RunLoop() advances it per packet.
+uint64_t gFakeNowUs = 0;
+uint64_t FakeNowUs() { return gFakeNowUs; }
 
 uint8_t PatternByte(uint32_t packet, size_t i) {
     return static_cast<uint8_t>((i * 31 + packet * 7) % 251);
@@ -106,7 +111,9 @@ struct LoopResult {
 
 // RenderThread::main()'s loop: read until a whole packet is there, decode
 // (check and consume) every complete packet, repeat until the stream is dry.
-LoopResult RunLoop(ReadBuffer& readBuf, FakeStream& stream, size_t expectedPackets) {
+// The fake clock advances |usPerPacket| after each packet.
+LoopResult RunLoop(ReadBuffer& readBuf, FakeStream& stream, size_t expectedPackets,
+                   uint64_t usPerPacket = 0) {
     LoopResult r;
     bool anyProgress = false;
     while (r.packets.size() < expectedPackets) {
@@ -140,6 +147,7 @@ LoopResult RunLoop(ReadBuffer& readBuf, FakeStream& stream, size_t expectedPacke
             }
             r.packets.push_back({size, readBuf.size()});
             readBuf.consume(size);
+            gFakeNowUs += usPerPacket;
             anyProgress = true;
         }
     }
@@ -243,19 +251,127 @@ TEST(ReadBuffer, MediumPacketAfterLargeOne) {
     EXPECT_EQ(r.finalBufferSize, r.packets[2].bufferSizeAtDecode);
 }
 
-// Large packets back to back reuse the buffer when the next one fits, and a
-// much smaller large packet gets a smaller buffer. The slack left by rounding
+// Large packets back to back (within the hold time) reuse the buffer when the
+// next one fits, also a much smaller one; the buffer goes back to the default
+// once no large packet has come for the hold time. The slack left by rounding
 // up holds the next header, so getData() knows the next size.
 TEST(ReadBuffer, LargePacketsBackToBack) {
     std::vector<uint32_t> sizes = {40 * kMiB - 1000, 40 * kMiB - 100, 10 * kMiB, 64};
     FakeStream stream(MakeStream(sizes), 1 * kMiB);
-    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink);
-    const auto r = RunLoop(readBuf, stream, sizes.size());
+    gFakeNowUs = 1000;
+    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
+    const auto r = RunLoop(readBuf, stream, sizes.size(), 1000);
+    EXPECT_TRUE(r.contentsOk);
+    ASSERT_EQ(r.packets.size(), sizes.size());
+    EXPECT_EQ(r.packets[0].bufferSizeAtDecode, 40 * kMiB);
+    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, 40 * kMiB);
+    EXPECT_EQ(r.packets[2].bufferSizeAtDecode, 40 * kMiB);
+    EXPECT_EQ(r.finalBufferSize, 40 * kMiB);
+    // Still held just before the hold time is over, given back after it.
+    gFakeNowUs += ReadBuffer::kLargeHoldUs - 4000;
+    readBuf.getData(&stream, readBuf.validData() + 1);
+    EXPECT_EQ(readBuf.size(), 40 * kMiB);
+    gFakeNowUs += 4000;
+    readBuf.getData(&stream, readBuf.validData() + 1);
+    EXPECT_EQ(readBuf.size(), kDefaultSize);
+}
+
+// Large packets further apart than the hold time are each given back at
+// once, and a much smaller large packet gets a smaller buffer.
+TEST(ReadBuffer, LargePacketsFarApart) {
+    std::vector<uint32_t> sizes = {40 * kMiB - 1000, 40 * kMiB - 100, 10 * kMiB, 64};
+    FakeStream stream(MakeStream(sizes), 1 * kMiB);
+    gFakeNowUs = 1000;
+    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
+    const auto r = RunLoop(readBuf, stream, sizes.size(), ReadBuffer::kLargeHoldUs + 1);
     EXPECT_TRUE(r.contentsOk);
     ASSERT_EQ(r.packets.size(), sizes.size());
     EXPECT_EQ(r.packets[0].bufferSizeAtDecode, 40 * kMiB);
     EXPECT_EQ(r.packets[1].bufferSizeAtDecode, 40 * kMiB);
     EXPECT_EQ(r.packets[2].bufferSizeAtDecode, 10 * kMiB);
+    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
+}
+
+// A large packet every "frame" among small ones (the per-frame command buffer
+// case, ModAVD/ModAVD#254 review P2-1): from the second one on the large
+// buffer is kept, so there are only two large allocations in all; it is given
+// back once the large packets stop for the hold time.
+std::vector<uint32_t> FrameSizes(int frames, uint32_t large) {
+    std::vector<uint32_t> sizes;
+    for (int f = 0; f < frames; ++f) {
+        sizes.push_back(large);
+        for (int i = 0; i < 20; ++i) sizes.push_back(64 + 16 * i);
+    }
+    sizes.push_back(64);
+    return sizes;
+}
+
+TEST(ReadBuffer, RepeatedLargePacketsKeepTheBuffer) {
+    // 21 packets a frame, 1 ms each: a large packet every 21 ms; 75 ms each:
+    // every 1.575 s, so the hold has to be renewed by every large packet.
+    for (uint64_t usPerPacket : {uint64_t(1000), uint64_t(75000)}) {
+        SCOPED_TRACE(usPerPacket);
+        const uint32_t large = 10 * kMiB + 4321;
+        const auto sizes = FrameSizes(10, large);
+        FakeStream stream(MakeStream(sizes), 4096);
+        gFakeNowUs = 1000;
+        ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
+        const uint64_t growsBefore = MemoryDiagnostics::get().readBufLargeGrows();
+        const auto r = RunLoop(readBuf, stream, sizes.size(), usPerPacket);
+        EXPECT_TRUE(r.contentsOk);
+        ASSERT_EQ(r.packets.size(), sizes.size());
+        EXPECT_EQ(MemoryDiagnostics::get().readBufLargeGrows() - growsBefore, 2u);
+        // The last small packet of the first frame is decoded from the default
+        // buffer (the first large packet alone is given back), the last one of
+        // every later frame from the kept large buffer.
+        EXPECT_EQ(r.packets[20].bufferSizeAtDecode, kDefaultSize);
+        for (size_t f = 1; f < 10; ++f) {
+            SCOPED_TRACE(f);
+            EXPECT_EQ(r.packets[f * 21].bufferSizeAtDecode, RoundUp64K(large));
+            EXPECT_EQ(r.packets[f * 21 + 20].bufferSizeAtDecode, RoundUp64K(large));
+        }
+        EXPECT_EQ(r.finalBufferSize, RoundUp64K(large));
+        gFakeNowUs += ReadBuffer::kLargeHoldUs;
+        readBuf.getData(&stream, readBuf.validData() + 1);
+        EXPECT_EQ(readBuf.size(), kDefaultSize);
+    }
+}
+
+// The same with the large packets more than the hold time apart: every one is
+// given back, as without the hold.
+TEST(ReadBuffer, LargePacketsEveryFewSecondsAreGivenBack) {
+    const uint32_t large = 10 * kMiB + 4321;
+    const auto sizes = FrameSizes(5, large);
+    FakeStream stream(MakeStream(sizes), 4096);
+    gFakeNowUs = 1000;
+    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
+    const uint64_t growsBefore = MemoryDiagnostics::get().readBufLargeGrows();
+    // 21 packets a frame, 100 ms each: a large packet every 2.1 s.
+    const auto r = RunLoop(readBuf, stream, sizes.size(), 100 * 1000);
+    EXPECT_TRUE(r.contentsOk);
+    ASSERT_EQ(r.packets.size(), sizes.size());
+    EXPECT_EQ(MemoryDiagnostics::get().readBufLargeGrows() - growsBefore, 5u);
+    for (size_t f = 0; f < 5; ++f) {
+        EXPECT_EQ(r.packets[f * 21 + 20].bufferSizeAtDecode, kDefaultSize);
+    }
+    EXPECT_EQ(r.finalBufferSize, kDefaultSize);
+}
+
+// A large packet that arrives in many pieces counts once: it does not start
+// the hold by itself.
+TEST(ReadBuffer, PiecesOfOneLargePacketCountOnce) {
+    const uint32_t large = 16 * kMiB;
+    std::vector<uint32_t> sizes = {64, large, 64};
+    const size_t start = 64;
+    std::vector<size_t> stalls;
+    for (size_t at = start + 100; at < start + large; at += 1 * kMiB) stalls.push_back(at);
+    FakeStream stream(MakeStream(sizes), 512 * 1024, stalls);
+    gFakeNowUs = 1000;
+    ReadBuffer readBuf(kDefaultSize, ReadBuffer::LargePackets::kShrink, FakeNowUs);
+    const auto r = RunLoop(readBuf, stream, sizes.size(), 10);
+    EXPECT_TRUE(r.contentsOk);
+    ASSERT_EQ(r.packets.size(), sizes.size());
+    EXPECT_EQ(r.packets[1].bufferSizeAtDecode, RoundUp64K(large));
     EXPECT_EQ(r.finalBufferSize, kDefaultSize);
 }
 

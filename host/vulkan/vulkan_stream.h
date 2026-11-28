@@ -72,6 +72,10 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
     // The opcode of the packet being decoded, for clearPool()'s log line.
     void setOpcode(uint32_t opcode);
 
+    // Brings the statistics (vkPoolBytes) up to date with the pool. clearPool()
+    // does this; call it after freeing the pool directly (the sub-decoder).
+    void accountPool();
+
     void setHandleMapping(VulkanHandleMapping* mapping);
     void unsetHandleMapping();
     VulkanHandleMapping* handleMapping() const;
@@ -91,6 +95,7 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
     VulkanHandleMapping* mCurrentHandleMapping;
     uint32_t mFeatureBits = 0;
     uint32_t mOpcode = 0;
+    size_t mCountedPoolBytes = 0;  // what the statistics have for mPool
 };
 
 class VulkanMemReadingStream : public VulkanStream {

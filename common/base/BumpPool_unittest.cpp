@@ -158,5 +158,141 @@ TEST(BumpPool, LargeAllocCountsPerGeneration) {
     EXPECT_EQ(pool.largeBytesThisGeneration(), 0u);
 }
 
+// The hold for large allocations that keep coming (review P2-1), with a fake
+// clock.
+uint64_t gFakeNowUs = 0;
+uint64_t FakeNowUs() { return gFakeNowUs; }
+
+// A single generation with large allocations is freed by the next freeAll(),
+// as before (several in one generation count as one).
+TEST(BumpPool, SingleLargeAllocIsNotKept) {
+    gFakeNowUs = 1000;
+    BumpPool pool(64, 1 * kMiB, FakeNowUs);
+    ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
+    ASSERT_NE(pool.alloc(2 * kMiB), nullptr);
+    pool.freeAll();
+    EXPECT_EQ(pool.spareBytes(), 0u);
+    EXPECT_EQ(pool.heldBytes(), 64u);
+}
+
+// Large allocations every "frame": from the second one on the block is kept
+// and reused, also across generations without a large allocation, and freed
+// once there has been none for the hold time.
+TEST(BumpPool, RepeatedLargeAllocsReuseOneBlock) {
+    for (uint64_t usPerGeneration : {uint64_t(100), uint64_t(75000)}) {
+        SCOPED_TRACE(usPerGeneration);
+        gFakeNowUs = 1000;
+        BumpPool pool(64, 1 * kMiB, FakeNowUs);
+        void* kept = nullptr;
+        for (int frame = 0; frame < 20; ++frame) {
+            SCOPED_TRACE(frame);
+            uint8_t* p = static_cast<uint8_t*>(pool.alloc(10 * kMiB + 3));
+            ASSERT_NE(p, nullptr);
+            std::memset(p, frame, 10 * kMiB + 3);
+            if (frame >= 2) EXPECT_EQ(p, kept);
+            pool.freeAll();
+            gFakeNowUs += usPerGeneration;
+            if (frame >= 1) {
+                EXPECT_EQ(pool.spareBytes(), 10 * kMiB + 8);
+                kept = p;
+            } else {
+                EXPECT_EQ(pool.spareBytes(), 0u);
+            }
+            // Small generations in between keep it.
+            for (int i = 0; i < 20; ++i) {
+                ASSERT_NE(pool.alloc(16), nullptr);
+                pool.freeAll();
+                gFakeNowUs += usPerGeneration;
+            }
+            if (frame >= 1) EXPECT_EQ(pool.spareBytes(), 10 * kMiB + 8);
+        }
+        EXPECT_EQ(pool.heldBytes(), 64 + 10 * kMiB + 8);
+        gFakeNowUs += BumpPool::kLargeHoldUs;
+        pool.freeAll();
+        EXPECT_EQ(pool.spareBytes(), 0u);
+        EXPECT_EQ(pool.heldBytes(), 64u);
+    }
+}
+
+// Large allocations further apart than the hold time are not kept.
+TEST(BumpPool, LargeAllocsFarApartAreNotKept) {
+    gFakeNowUs = 1000;
+    BumpPool pool(64, 1 * kMiB, FakeNowUs);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_NE(pool.alloc(10 * kMiB), nullptr);
+        pool.freeAll();
+        EXPECT_EQ(pool.spareBytes(), 0u);
+        gFakeNowUs += BumpPool::kLargeHoldUs;
+    }
+}
+
+// The kept block is reused only by an allocation it fits and is at most twice
+// as big as; otherwise the new block replaces it.
+TEST(BumpPool, KeptBlockReusedOnlyWhenItFits) {
+    gFakeNowUs = 1000;
+    BumpPool pool(64, 1 * kMiB, FakeNowUs);
+    ASSERT_NE(pool.alloc(40 * kMiB), nullptr);
+    pool.freeAll();
+    void* big = pool.alloc(40 * kMiB);
+    ASSERT_NE(big, nullptr);
+    pool.freeAll();
+    ASSERT_EQ(pool.spareBytes(), 40 * kMiB);
+    // Half of it is still reused.
+    EXPECT_EQ(pool.alloc(20 * kMiB), big);
+    pool.freeAll();
+    EXPECT_EQ(pool.spareBytes(), 40 * kMiB);
+    // Much smaller: a block of its own, which is kept instead.
+    void* small = pool.alloc(9 * kMiB);
+    ASSERT_NE(small, nullptr);
+    EXPECT_NE(small, big);
+    pool.freeAll();
+    EXPECT_EQ(pool.spareBytes(), 9 * kMiB);
+    // Bigger than the kept block: a new one, kept instead.
+    void* bigger = pool.alloc(12 * kMiB);
+    ASSERT_NE(bigger, nullptr);
+    pool.freeAll();
+    EXPECT_EQ(pool.spareBytes(), 12 * kMiB);
+    EXPECT_EQ(pool.alloc(12 * kMiB), bigger);
+    pool.freeAll();
+}
+
+// Several large allocations in one generation: all stay valid until
+// freeAll(), the last one is kept.
+TEST(BumpPool, SeveralLargeAllocsInOneGenerationWhileHolding) {
+    gFakeNowUs = 1000;
+    BumpPool pool(64, 1 * kMiB, FakeNowUs);
+    ASSERT_NE(pool.alloc(4 * kMiB), nullptr);
+    pool.freeAll();
+    uint8_t* a = static_cast<uint8_t*>(pool.alloc(4 * kMiB));
+    uint8_t* b = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
+    ASSERT_TRUE(a && b);
+    std::memset(a, 1, 4 * kMiB);
+    std::memset(b, 2, 3 * kMiB);
+    pool.freeAll();
+    EXPECT_EQ(pool.spareBytes(), 3 * kMiB);
+    // The kept 3 MiB block serves the first 3 MiB allocation only.
+    uint8_t* c = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
+    uint8_t* d = static_cast<uint8_t*>(pool.alloc(3 * kMiB));
+    EXPECT_EQ(c, b);
+    ASSERT_NE(d, nullptr);
+    EXPECT_NE(d, c);
+    std::memset(c, 3, 3 * kMiB);
+    std::memset(d, 4, 3 * kMiB);
+    EXPECT_EQ(c[3 * kMiB - 1], 3);
+    pool.freeAll();
+}
+
+// Threshold 0: no large path, nothing kept.
+TEST(BumpPool, ThresholdZeroKeepsNothing) {
+    gFakeNowUs = 1000;
+    BumpPool pool(64, 0, FakeNowUs);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_NE(pool.alloc(20 * kMiB), nullptr);
+        pool.freeAll();
+        EXPECT_EQ(pool.spareBytes(), 0u);
+    }
+    EXPECT_EQ(pool.storageBytes(), 40 * kMiB);
+}
+
 }  // namespace base
 }  // namespace gfxstream

@@ -39,11 +39,12 @@ VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& 
     if (features.VulkanShaderFloat16Int8.enabled()) {
         mFeatureBits |= VULKAN_STREAM_FEATURE_SHADER_FLOAT16_INT8_BIT;
     }
-    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(mPool.storageBytes()));
+    mCountedPoolBytes = mPool.heldBytes();
+    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(mCountedPoolBytes));
 }
 
 VulkanStream::~VulkanStream() {
-    host::MemoryDiagnostics::get().vkPoolResized(-static_cast<int64_t>(mPool.storageBytes()));
+    host::MemoryDiagnostics::get().vkPoolResized(-static_cast<int64_t>(mCountedPoolBytes));
 }
 
 void VulkanStream::setStream(IOStream* stream) { mStream = stream; }
@@ -171,10 +172,10 @@ void VulkanStream::clearPool() {
     const size_t largeBytes = mPool.largeBytesThisGeneration();
     mPool.freeAll();
     const size_t after = mPool.storageBytes();
+    accountPool();
     if (after == before && !largeAllocs) return;
 
     auto& diagnostics = host::MemoryDiagnostics::get();
-    diagnostics.vkPoolResized(static_cast<int64_t>(after) - static_cast<int64_t>(before));
     for (size_t i = 0; i < largeAllocs; ++i) diagnostics.vkPoolLargeAlloc();
     const bool bigStorage = after > before && after > host::MemoryDiagnostics::kLargeBufferBytes;
     if (!bigStorage && !largeAllocs) return;
@@ -182,10 +183,20 @@ void VulkanStream::clearPool() {
     if (diagnostics.takeLargeBufferLine(&suppressed)) {
         GFXSTREAM_INFO(
             "MAS: vk-pool %s tid=%lu opcode=%u storage=%zu->%zu largeAllocs=%zu largeBytes=%zu "
-            "suppressed=%llu",
+            "kept=%zu suppressed=%llu",
             bigStorage ? "grow" : "large-alloc", gfxstream::base::getCurrentThreadId(), mOpcode,
-            before, after, largeAllocs, largeBytes, static_cast<unsigned long long>(suppressed));
+            before, after, largeAllocs, largeBytes, mPool.spareBytes(),
+            static_cast<unsigned long long>(suppressed));
     }
+}
+
+// The pool's storage and kept large block in the statistics, as they are now.
+void VulkanStream::accountPool() {
+    const size_t held = mPool.heldBytes();
+    if (held == mCountedPoolBytes) return;
+    host::MemoryDiagnostics::get().vkPoolResized(static_cast<int64_t>(held) -
+                                                 static_cast<int64_t>(mCountedPoolBytes));
+    mCountedPoolBytes = held;
 }
 
 void VulkanStream::setOpcode(uint32_t opcode) { mOpcode = opcode; }
