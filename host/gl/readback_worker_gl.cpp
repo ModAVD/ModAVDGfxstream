@@ -17,6 +17,8 @@
 
 #include <string.h>
 
+#include <chrono>
+
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
@@ -24,6 +26,7 @@
 #include "context_helper.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/color_buffer_interface.h"
+#include "render-utils/readback_diagnostics.h"
 
 namespace gfxstream {
 namespace host {
@@ -247,10 +250,29 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes) 
     lock.unlock();
 
     auto buffer = display.mBuffers[display.mMapCopyIndex];
+    // Timed in two parts for the readback statistics: the map waits for the
+    // GPU to finish the glReadPixels into this buffer; the memcpy and unmap
+    // touch the destination (the screenshot shared memory) page by page.
+    const auto mapStart = std::chrono::steady_clock::now();
     s_gles2.glBindBuffer(GL_COPY_READ_BUFFER, buffer);
     void* pixels = s_gles2.glMapBufferRange(GL_COPY_READ_BUFFER, 0, bytes, GL_MAP_READ_BIT);
-    memcpy(buf, pixels, bytes);
+    const auto copyStart = std::chrono::steady_clock::now();
+    if (pixels) {
+        memcpy(buf, pixels, bytes);
+    }
     s_gles2.glUnmapBuffer(GL_COPY_READ_BUFFER);
+    const auto copyEnd = std::chrono::steady_clock::now();
+    const auto us = [](std::chrono::steady_clock::duration d) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+    };
+    auto& diagnostics = ReadbackDiagnostics::get();
+    diagnostics.readback(ReadbackSource::HostFrameMap, 0, 0, bytes, us(copyStart - mapStart),
+                         pixels ? ReadbackOutcome::Returned : ReadbackOutcome::Failed);
+    if (pixels) {
+        diagnostics.readback(ReadbackSource::HostFrameCopy, 0, 0, bytes,
+                             us(copyEnd - copyStart), ReadbackOutcome::Returned);
+    }
 
     lock.lock();
     display.mIsCopying = false;

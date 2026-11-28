@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <time.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include "gfxstream/common/logging.h"
 
@@ -17,6 +21,9 @@ namespace host {
 
 // Counts requested/read-back bytes, never driver allocations or leaked bytes.
 // HostFrame counts callback submissions, not reads by a shared-memory consumer.
+// HostFrameMap / HostFrameCopy are the two halves of handing a frame to that
+// consumer (ReadbackWorkerGl::getPixels): mapping the PBO, which waits for the
+// GPU readback, and the memcpy out of it plus the unmap.
 enum class ReadbackSource {
     Guest,
     GuestDma,
@@ -25,6 +32,8 @@ enum class ReadbackSource {
     HostFrame,
     GlPixels,
     GlScaled,
+    HostFrameMap,
+    HostFrameCopy,
     Count
 };
 enum class ReadbackOutcome { Returned, Failed };
@@ -62,6 +71,11 @@ class ReadbackDiagnostics {
             row.bytes += bytes;
             row.elapsedUs += elapsedUs;
             row.maxUs = std::max(row.maxUs, elapsedUs);
+            ++row.minuteCalls;
+            row.minuteMaxUs = std::max(row.minuteMaxUs, elapsedUs);
+            for (size_t i = 0; i < kOverUs.size(); ++i) {
+                row.minuteOver[i] += elapsedUs > kOverUs[i];
+            }
             row.width = width;
             row.height = height;
             row.handle = handle;
@@ -81,6 +95,33 @@ class ReadbackDiagnostics {
                 name(source), width, height, static_cast<unsigned long long>(bytes),
                 static_cast<unsigned long long>(elapsedUs), handle,
                 static_cast<unsigned long long>(puid), static_cast<unsigned long long>(failures));
+        }
+        logSummary(summary);
+    }
+
+    // Called for every frame the guest posts (FrameBuffer::postImpl). The
+    // intervals between posts go into the per-minute post-interval line. A
+    // long interval is either a stall or a still screen (nothing posted).
+    void framePosted() {
+        std::optional<Snapshot> summary;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            const auto now = mNow();
+            if (mHavePost) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    now - mLastPost)
+                                    .count();
+                if (mPostIntervalsUs.size() < kMaxPostIntervals) {
+                    mPostIntervalsUs.push_back(
+                        static_cast<uint32_t>(std::clamp<int64_t>(us, 0, UINT32_MAX)));
+                } else {
+                    ++mPostIntervalsDropped;
+                }
+            }
+            mHavePost = true;
+            mLastPost = now;
+            ++mPosts;
+            summary = snapshotLocked();
         }
         logSummary(summary);
     }
@@ -171,8 +212,35 @@ class ReadbackDiagnostics {
         logSummary(summary);
     }
 
+    // Local wall clock time, e.g. 2026-11-29T18:09:17.042.
+    static std::array<char, 32> wallClock() {
+        const auto now = std::chrono::system_clock::now();
+        const time_t t = std::chrono::system_clock::to_time_t(now);
+        const int ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
+                .count() %
+            1000);
+        struct tm tm = {};
+#ifdef _WIN32
+        localtime_s(&tm, &t);
+#else
+        localtime_r(&t, &tm);
+#endif
+        std::array<char, 32> out{};
+        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
+                 tm.tm_sec, ms);
+        return out;
+    }
+
    private:
     static constexpr size_t kSourceCount = static_cast<size_t>(ReadbackSource::Count);
+    // Per-minute counts of calls over 5, 20, 50 and 100 ms.
+    static constexpr std::array<uint64_t, 4> kOverUs = {5000, 20000, 50000, 100000};
+    // Post intervals over 50, 100 and 250 ms.
+    static constexpr std::array<uint32_t, 3> kPostOverUs = {50000, 100000, 250000};
+    // At 240 posts a second a minute is 14400 intervals; keep a margin.
+    static constexpr size_t kMaxPostIntervals = 1 << 16;
     struct LogBudget {
         Clock::time_point window{};
         unsigned reported = 0;
@@ -189,6 +257,9 @@ class ReadbackDiagnostics {
     struct Readbacks {
         uint64_t calls = 0, bytes = 0, elapsedUs = 0, maxUs = 0, failures = 0;
         uint64_t loggedCalls = 0;
+        // Since the last line of this source.
+        uint64_t minuteCalls = 0, minuteMaxUs = 0;
+        std::array<uint64_t, 4> minuteOver{};
         int width = 0, height = 0;
         uint32_t handle = 0;
         uint64_t puid = 0;
@@ -201,12 +272,39 @@ class ReadbackDiagnostics {
         uint64_t eglContextCpuOnly = 0;
         uint64_t eglContextRestoreFailures = 0;
     };
+    struct PostIntervals {
+        uint64_t posts = 0;          // since start
+        uint64_t intervals = 0;      // in this window
+        uint64_t dropped = 0;        // intervals not kept (window full)
+        uint32_t p50Us = 0, p95Us = 0, maxUs = 0;
+        std::array<uint64_t, 3> over{};
+    };
     struct Snapshot {
         std::array<Readbacks, kSourceCount> rows{};
         std::array<bool, kSourceCount> changed{};
         Resources resources;
         bool resourcesChanged = false;
+        std::optional<PostIntervals> post;
     };
+    // Sorts |us| in part. Nearest-rank percentiles.
+    static PostIntervals summarizePostIntervals(std::vector<uint32_t>& us) {
+        PostIntervals p;
+        p.intervals = us.size();
+        if (us.empty()) return p;
+        const auto rank = [&](double q) {
+            size_t k = static_cast<size_t>(q * static_cast<double>(us.size()) + 0.999999);
+            k = std::min(std::max<size_t>(k, 1), us.size()) - 1;
+            std::nth_element(us.begin(), us.begin() + k, us.end());
+            return us[k];
+        };
+        p.p50Us = rank(0.50);
+        p.p95Us = rank(0.95);
+        p.maxUs = *std::max_element(us.begin(), us.end());
+        for (uint32_t v : us) {
+            for (size_t i = 0; i < kPostOverUs.size(); ++i) p.over[i] += v > kPostOverUs[i];
+        }
+        return p;
+    }
     static const char* name(ReadbackSource source) {
         switch (source) {
             case ReadbackSource::Guest:
@@ -223,6 +321,10 @@ class ReadbackDiagnostics {
                 return "gl-pixels";
             case ReadbackSource::GlScaled:
                 return "gl-scaled";
+            case ReadbackSource::HostFrameMap:
+                return "host-frame-map";
+            case ReadbackSource::HostFrameCopy:
+                return "host-frame-copy";
             case ReadbackSource::Count:
                 break;
         }
@@ -239,26 +341,60 @@ class ReadbackDiagnostics {
             snapshot.rows[i] = row;
             snapshot.changed[i] = true;
             row.loggedCalls = row.calls;
+            row.minuteCalls = 0;
+            row.minuteMaxUs = 0;
+            row.minuteOver = {};
         }
         snapshot.resources = mResources;
         snapshot.resourcesChanged = mResourceRevision != mLoggedResourceRevision;
         mLoggedResourceRevision = mResourceRevision;
+        if (!mPostIntervalsUs.empty() || mPostIntervalsDropped) {
+            PostIntervals post = summarizePostIntervals(mPostIntervalsUs);
+            post.posts = mPosts;
+            post.dropped = mPostIntervalsDropped;
+            snapshot.post = post;
+            mPostIntervalsUs.clear();
+            mPostIntervalsDropped = 0;
+        }
         return snapshot;
     }
+    // The per-minute fields and wall= are appended at the end of each line,
+    // so readers that look for the older fields by name keep working.
     static void logSummary(const std::optional<Snapshot>& snapshot) {
         if (!snapshot) return;
+        const auto wall = wallClock();
         for (size_t i = 0; i < snapshot->rows.size(); ++i) {
             if (!snapshot->changed[i]) continue;
             const auto& row = snapshot->rows[i];
             GFXSTREAM_INFO(
                 "MAS: readback source=%s calls=%llu bytes=%llu failures=%llu "
-                "totalUs=%llu maxUs=%llu lastSize=%dx%d lastCb=%u lastPuid=%llu",
+                "totalUs=%llu maxUs=%llu lastSize=%dx%d lastCb=%u lastPuid=%llu "
+                "minuteCalls=%llu minuteMaxUs=%llu gt5ms=%llu gt20ms=%llu gt50ms=%llu "
+                "gt100ms=%llu wall=%s",
                 name(static_cast<ReadbackSource>(i)), static_cast<unsigned long long>(row.calls),
                 static_cast<unsigned long long>(row.bytes),
                 static_cast<unsigned long long>(row.failures),
                 static_cast<unsigned long long>(row.elapsedUs),
                 static_cast<unsigned long long>(row.maxUs), row.width, row.height, row.handle,
-                static_cast<unsigned long long>(row.puid));
+                static_cast<unsigned long long>(row.puid),
+                static_cast<unsigned long long>(row.minuteCalls),
+                static_cast<unsigned long long>(row.minuteMaxUs),
+                static_cast<unsigned long long>(row.minuteOver[0]),
+                static_cast<unsigned long long>(row.minuteOver[1]),
+                static_cast<unsigned long long>(row.minuteOver[2]),
+                static_cast<unsigned long long>(row.minuteOver[3]), wall.data());
+        }
+        if (snapshot->post) {
+            const auto& post = *snapshot->post;
+            GFXSTREAM_INFO(
+                "MAS: readback post-interval posts=%llu intervals=%llu p50Us=%u p95Us=%u "
+                "maxUs=%u gt50ms=%llu gt100ms=%llu gt250ms=%llu dropped=%llu wall=%s",
+                static_cast<unsigned long long>(post.posts),
+                static_cast<unsigned long long>(post.intervals), post.p50Us, post.p95Us,
+                post.maxUs, static_cast<unsigned long long>(post.over[0]),
+                static_cast<unsigned long long>(post.over[1]),
+                static_cast<unsigned long long>(post.over[2]),
+                static_cast<unsigned long long>(post.dropped), wall.data());
         }
         if (!snapshot->resourcesChanged) return;
         const auto& resources = snapshot->resources;
@@ -267,7 +403,7 @@ class ReadbackDiagnostics {
             "cbRgbaEstimateBytes=%llu cleanupDeferred=%llu cleanupRecovered=%llu "
             "cleanupAbandoned=%llu pendingRgbaEstimateBytes=%llu "
             "threadsCreated=%llu threadsReleased=%llu eglContextCpuOnly=%llu "
-            "eglContextRestoreFailures=%llu",
+            "eglContextRestoreFailures=%llu wall=%s",
             static_cast<unsigned long long>(resources.created),
             static_cast<unsigned long long>(resources.released),
             static_cast<unsigned long long>(resources.liveRgba),
@@ -278,7 +414,7 @@ class ReadbackDiagnostics {
             static_cast<unsigned long long>(resources.threadsCreated),
             static_cast<unsigned long long>(resources.threadsReleased),
             static_cast<unsigned long long>(resources.eglContextCpuOnly),
-            static_cast<unsigned long long>(resources.eglContextRestoreFailures));
+            static_cast<unsigned long long>(resources.eglContextRestoreFailures), wall.data());
     }
 
     std::mutex mMutex;
@@ -286,6 +422,12 @@ class ReadbackDiagnostics {
     std::array<LogBudget, static_cast<size_t>(DiagnosticEvent::Count)> mEventLogs{};
     std::array<Readbacks, kSourceCount> mReadbacks{};
     Clock::time_point mLastLog;
+    // Post intervals of the current window, in microseconds.
+    std::vector<uint32_t> mPostIntervalsUs;
+    uint64_t mPostIntervalsDropped = 0;
+    uint64_t mPosts = 0;
+    bool mHavePost = false;
+    Clock::time_point mLastPost{};
     Resources mResources;
     uint64_t mResourceRevision = 0, mLoggedResourceRevision = 0;
 };

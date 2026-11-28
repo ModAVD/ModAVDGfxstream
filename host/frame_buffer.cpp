@@ -2739,6 +2739,10 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
         return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
     }
 
+    // Before taking m_lock: the intervals between posts as the guest sends
+    // them, for the per-minute post-interval line.
+    ReadbackDiagnostics::get().framePosted();
+
     std::optional<AutoLock> lock;
 #if GFXSTREAM_ENABLE_HOST_GLES
     std::optional<RecursiveScopedContextBind> bind;
