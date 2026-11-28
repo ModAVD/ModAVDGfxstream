@@ -416,8 +416,13 @@ AstcCpuDecompressorOptions globalOptions() {
 }  // namespace
 
 AstcCpuDecompressor& AstcCpuDecompressor::get() {
-    static AstcCpuDecompressorImpl instance(globalOptions());
-    return instance;
+    // MAS local (ModAVD/ModAVD#254): never destroyed. Its destructor waits for the eviction and
+    // worker threads under mMutex, and at process exit Windows ends all other threads before the
+    // static destructors run: a thread ended while holding mMutex (the eviction thread freeing
+    // contexts, or a render thread in decompress()) would make the exit hang. The threads and
+    // the memory go with the process.
+    static AstcCpuDecompressorImpl* const instance = new AstcCpuDecompressorImpl(globalOptions());
+    return *instance;
 }
 
 std::unique_ptr<AstcCpuDecompressor> AstcCpuDecompressor::create(
