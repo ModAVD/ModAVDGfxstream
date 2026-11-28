@@ -56,6 +56,7 @@ enum class AstcBc3Reason {
     Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
     Tiling,      // not VK_IMAGE_TILING_OPTIMAL
     Samples,     // more than one sample
+    EdgeBlocks,  // a mip level's last BC3 block would read past the last ASTC block
 };
 
 // The parts of a VkImageCreateInfo the decision looks at.
@@ -87,8 +88,9 @@ struct AstcBc3Decision {
 // sampled texture: no create
 // flags and no format list (so no views of another format, no cube / array / sparse use),
 // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
-// attachment or storage use, which BC3 cannot have). Whatever is not known to be safe stays
-// RGBA8, which only costs memory.
+// attachment or storage use, which BC3 cannot have); and every mip level passes
+// astcBc3BlocksInsideAstcGrid(). Whatever is not known to be safe stays RGBA8, which only costs
+// memory.
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
 
 // Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
@@ -103,6 +105,15 @@ inline bool isAstcLdr(VkFormat format) { return isAstcLdrSrgb(format) || isAstcL
 
 // Block size of an ASTC LDR format, {0, 0} for anything else.
 VkExtent2D astcBlockExtent(VkFormat format);
+
+// The BC3 shader decodes all 16 pixels of every 4x4 block, also the ones past the edge of the
+// image, and uses them to pick the block's endpoints. A pixel past the last ASTC block reads
+// outside the image that holds the ASTC blocks (zeros with robustness: an all-zero ASTC block
+// decodes to the magenta error colour), which pulls the endpoints of the whole edge block off.
+// True if this cannot happen at any of the mip levels: for each level,
+// roundUp(width, 4) <= roundUp(width, blockWidth), and the same for the height. Always true
+// for power-of-two sizes and for 4x4, 8x8 and 12x12 blocks.
+bool astcBc3BlocksInsideAstcGrid(VkExtent3D extent, uint32_t mipLevels, VkExtent2D astcBlock);
 
 // The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB /
 // BC3_UNORM when transcoded, R8G8B8A8_SRGB / R8G8B8A8_UNORM when decoded; the sRGB-ness always

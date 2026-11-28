@@ -111,6 +111,24 @@ VkExtent2D astcBlockExtent(VkFormat format) {
     }
 }
 
+namespace {
+
+uint64_t roundUp(uint64_t x, uint64_t multiple) { return (x + multiple - 1) / multiple * multiple; }
+
+}  // namespace
+
+bool astcBc3BlocksInsideAstcGrid(VkExtent3D extent, uint32_t mipLevels, VkExtent2D astcBlock) {
+    if (astcBlock.width == 0 || astcBlock.height == 0) return false;
+    const uint32_t levels = mipLevels < 32 ? mipLevels : 32;
+    for (uint32_t i = 0; i < levels; ++i) {
+        const uint64_t w = extent.width >> i ? extent.width >> i : 1;
+        const uint64_t h = extent.height >> i ? extent.height >> i : 1;
+        if (roundUp(w, 4) > roundUp(w, astcBlock.width)) return false;
+        if (roundUp(h, 4) > roundUp(h, astcBlock.height)) return false;
+    }
+    return true;
+}
+
 VkFormat astcOutputFormat(VkFormat format, bool bc3) {
     if (isAstcLdrSrgb(format)) return bc3 ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB;
     if (isAstcLdrUnorm(format)) return bc3 ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
@@ -175,6 +193,12 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
     if (image.usage & ~kPlainUsage) return {false, AstcBc3Reason::Usage};
     if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
     if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
+    // Edge blocks of sizes that are not multiples of 4 (5x5 / 6x6 / 10x10 ... blocks only): the
+    // shader cannot be rebuilt here to clamp its reads, so such images are kept out instead.
+    if (!astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels,
+                                     astcBlockExtent(image.format))) {
+        return {false, AstcBc3Reason::EdgeBlocks};
+    }
     return {true, AstcBc3Reason::Transcoded};
 }
 
@@ -225,6 +249,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "not optimal tiling";
         case AstcBc3Reason::Samples:
             return "multisampled";
+        case AstcBc3Reason::EdgeBlocks:
+            return "edge BC3 blocks would read past the ASTC blocks";
     }
     return "unknown";
 }

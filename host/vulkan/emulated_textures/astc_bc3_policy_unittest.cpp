@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace gfxstream {
@@ -234,6 +235,71 @@ TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::MultiLayer);
     image = colourTexture(f, 256, 256);
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+}
+
+// Brute force: do the pixels the BC3 shader decodes for the BC3 blocks of the level (all of
+// [0, 4 * ceil(w / 4))) all fall in an ASTC block that exists ([0, ceil(w / B)) blocks)?
+bool simulatedInside(uint32_t w, uint32_t h, uint32_t bw, uint32_t bh) {
+    const uint32_t astcCols = (w + bw - 1) / bw, astcRows = (h + bh - 1) / bh;
+    for (uint32_t x = 0; x < (w + 3) / 4 * 4; ++x) {
+        if (x / bw >= astcCols) return false;
+    }
+    for (uint32_t y = 0; y < (h + 3) / 4 * 4; ++y) {
+        if (y / bh >= astcRows) return false;
+    }
+    return true;
+}
+
+TEST(AstcBc3Policy, EdgeBlocksMatchTheShaderFootprint) {
+    for (const auto& f : allAstcFormats()) {
+        for (uint32_t w = 1; w <= 130; ++w) {
+            for (uint32_t h : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 9u, 10u, 17u, 30u, 64u, 100u}) {
+                EXPECT_EQ(astcBc3BlocksInsideAstcGrid({w, h, 1}, 1, {f.w, f.h}),
+                          simulatedInside(w, h, f.w, f.h))
+                    << w << "x" << h << " block " << f.w << "x" << f.h;
+            }
+        }
+    }
+}
+
+TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
+    // Widths 1..64 that read past the ASTC blocks (cause-data.md 2.4, computed there offline).
+    auto failing = [](uint32_t bw) {
+        std::vector<uint32_t> out;
+        for (uint32_t w = 1; w <= 64; ++w) {
+            if (!astcBc3BlocksInsideAstcGrid({w, 4, 1}, 1, {bw, 4})) out.push_back(w);
+        }
+        return out;
+    };
+    EXPECT_TRUE(failing(4).empty());
+    EXPECT_TRUE(failing(8).empty());
+    EXPECT_TRUE(failing(12).empty());
+    EXPECT_EQ(failing(6),
+              (std::vector<uint32_t>{5, 6, 17, 18, 29, 30, 41, 42, 53, 54}));
+    EXPECT_EQ(failing(10), (std::vector<uint32_t>{9, 10, 29, 30, 49, 50}));
+    const auto five = failing(5);
+    for (uint32_t w : {5u, 9u, 10u, 13u, 14u, 15u, 25u, 29u, 30u, 33u, 34u, 35u, 45u}) {
+        EXPECT_NE(std::find(five.begin(), five.end(), w), five.end()) << w;
+    }
+    // Power-of-two sizes never fail, with their whole mip chain, for any block size.
+    for (const auto& f : allAstcFormats()) {
+        for (uint32_t s = 1; s <= 4096; s *= 2) {
+            auto image = colourTexture(f.srgb, s, s);
+            EXPECT_TRUE(astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels, {f.w, f.h}))
+                << s;
+            EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded) << f.srgb << " " << s;
+        }
+    }
+    // A level further down the chain can fail although level 0 passes: 96x96 with 6x6 blocks
+    // passes at 96, 48, 24 and 12 but not at 6.
+    EXPECT_TRUE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 4, {6, 6}));
+    EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 5, {6, 6}));
+    auto image = colourTexture(VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 96, 96);
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::EdgeBlocks);
+    // 1920x1080 with 8x8 blocks is fine.
+    image = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 1920, 1080);
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+    EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({16, 16, 1}, 1, {0, 0}));
 }
 
 TEST(AstcBc3Policy, PossibleForFormat) {
