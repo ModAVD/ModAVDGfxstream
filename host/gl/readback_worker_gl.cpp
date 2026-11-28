@@ -160,6 +160,12 @@ ReadbackWorkerGl::DoNextReadbackResult ReadbackWorkerGl::doNextReadback(uint32_t
             readAt = r.mReadPixelsIndexOdd;
         }
         r.m_readbackCount++;
+        // The newest buffer other than the latest one. Two readbacks in a row
+        // can hit the same buffer (buffer 2, when getPixels() moved
+        // mMapCopyIndex between two copies), so only move it on a change.
+        if (readAt != r.mPrevReadPixelsIndex) {
+            r.mPrevPrevReadPixelsIndex = r.mPrevReadPixelsIndex;
+        }
         r.mPrevReadPixelsIndex = readAt;
 
         cb->touch();
@@ -247,6 +253,7 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes) 
     }
     TrackedDisplay& display = it->second;
     display.mIsCopying = true;
+    const uint32_t readbacksAtStart = display.m_readbackCount;
     lock.unlock();
 
     auto buffer = display.mBuffers[display.mMapCopyIndex];
@@ -276,6 +283,20 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes) 
 
     lock.lock();
     display.mIsCopying = false;
+    // While we copied, doNextReadback() kept mMapCopyIndex on the buffer we
+    // were copying and read new frames into the other two. If frames came in,
+    // point the next copy at the newest readback that is not the latest one
+    // (the latest may still be in flight, as in the normal one-frame-behind
+    // case). Without this, a consumer that copies again right away, before the
+    // next post, would copy the same buffer a second time. That now happens
+    // whenever a copy overlaps posts, since the screenshot shared memory is
+    // copied on a thread of its own (ModAVD/ModAVD#254).
+    // mPrevPrevReadPixelsIndex is never the buffer of the latest readback
+    // (see doNextReadback()), so the copy stays one frame behind, as in the
+    // normal case.
+    if (display.m_readbackCount != readbacksAtStart) {
+        display.mMapCopyIndex = display.mPrevPrevReadPixelsIndex;
+    }
     lock.unlock();
 }
 

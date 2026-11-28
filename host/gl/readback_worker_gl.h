@@ -91,6 +91,10 @@ class ReadbackWorkerGl : public ReadbackWorker {
         uint32_t mReadPixelsIndexEven = 0;
         uint32_t mReadPixelsIndexOdd = 1;
         uint32_t mPrevReadPixelsIndex = 1;
+        // The newest buffer read into other than mPrevReadPixelsIndex; where
+        // getPixels() points the next copy after a copy that overlapped
+        // readbacks.
+        uint32_t mPrevPrevReadPixelsIndex = 0;
         uint32_t mMapCopyIndex = 0;
         bool mIsCopying = false;
         uint32_t mBufferSize = 0;
