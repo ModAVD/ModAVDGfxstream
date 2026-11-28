@@ -221,6 +221,21 @@ TEST(AstcBc3Policy, ColorOnlyKeeps3DAnd1DInRgba8) {
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::NotImage2D);
 }
 
+TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
+    const VkFormat f = VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    auto image = colourTexture(f, 256, 256);
+    for (uint32_t layers : {2u, 6u, 16u, 2048u}) {
+        image.arrayLayers = layers;
+        EXPECT_EQ(colorOnly(image), AstcBc3Reason::MultiLayer) << layers;
+    }
+    // A cube map: 6 layers and the cube flag; the layer count is reported first.
+    image.arrayLayers = 6;
+    image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::MultiLayer);
+    image = colourTexture(f, 256, 256);
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+}
+
 TEST(AstcBc3Policy, PossibleForFormat) {
     for (const auto& f : allAstcFormats()) {
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Off, f.srgb));

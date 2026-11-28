@@ -160,6 +160,13 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
     // on 11-28, solid colour patches; a 32^3 LUT encoded correctly to BC3 only darkens by 1-2 %
     // (offline), so the content was wrong, not just lossy. 1D images cannot hold BC blocks.
     if (image.imageType != VK_IMAGE_TYPE_2D) return {false, AstcBc3Reason::NotImage2D};
+    // Arrays and cube maps: the write view is a 2D_ARRAY view of all the layers. Such a
+    // non-compressed view of a block-texel-view-compatible image needs layerCount == 1 unless
+    // VK_KHR_maintenance6 is enabled and blockTexelViewCompatibleMultipleLayers is true
+    // (VUID-VkImageViewCreateInfo-image-09487, from memory). The host does not enable
+    // maintenance6. The RTX 4070 SUPER here reports the property, so this is about other
+    // drivers, but it is not allowed. One write view per layer would lift this.
+    if (image.arrayLayers != 1) return {false, AstcBc3Reason::MultiLayer};
     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -206,6 +213,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "plain sampled texture";
         case AstcBc3Reason::NotImage2D:
             return "1D or 3D image";
+        case AstcBc3Reason::MultiLayer:
+            return "more than one array layer";
         case AstcBc3Reason::Flags:
             return "has create flags";
         case AstcBc3Reason::FormatList:
