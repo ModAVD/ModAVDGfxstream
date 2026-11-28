@@ -50,14 +50,14 @@ enum class AstcBc3Reason {
     Transcoded,
     // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
     UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
-    NotImage2D,  // 1D or 3D image
-    MultiLayer,  // more than one array layer (cube maps too)
-    Flags,      // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
-    FormatList,  // a VkImageFormatListCreateInfo in pNext
-    Usage,       // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
-    Tiling,      // not VK_IMAGE_TILING_OPTIMAL
-    Samples,     // more than one sample
-    EdgeBlocks,  // a mip level's last BC3 block would read past the last ASTC block
+    NotImage2D,   // 1D or 3D image
+    MultiLayer,   // more than one array layer (cube maps too)
+    Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+    FormatList,   // a VkImageFormatListCreateInfo in pNext
+    Usage,        // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
+    Tiling,       // not VK_IMAGE_TILING_OPTIMAL
+    Samples,      // more than one sample
+    EdgeBlocks,   // a mip level's last BC3 block would read past the last ASTC block
 };
 
 // The parts of a VkImageCreateInfo the decision looks at.

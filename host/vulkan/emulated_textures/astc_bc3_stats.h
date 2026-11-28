@@ -27,8 +27,9 @@
 //
 // The first image of each (format, image type, reason) also gets a line of its own, written by
 // CompressedImageInfo::countInAstcBc3Stats():
-//   MAS: emulated texture VK_FORMAT_ASTC_6x6_SRGB_BLOCK VK_IMAGE_TYPE_2D -> VK_FORMAT_BC3_SRGB_BLOCK
-//       (SRGB colour texture, ...; ANDROID_EMU_VK_ASTC_BC3=2 ...) first image 1024x1024x1 ...
+//   MAS: emulated texture VK_FORMAT_ASTC_6x6_SRGB_BLOCK VK_IMAGE_TYPE_2D
+//       -> VK_FORMAT_BC3_SRGB_BLOCK (SRGB colour texture, ...; ANDROID_EMU_VK_ASTC_BC3=2 ...)
+//       first image 1024x1024x1 ...
 
 #include <time.h>
 #include <vulkan/vulkan.h>
@@ -155,8 +156,7 @@ class AstcBc3Stats {
         const auto now = std::chrono::system_clock::now();
         const time_t t = std::chrono::system_clock::to_time_t(now);
         const int ms = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
-                .count() %
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() %
             1000);
         struct tm tm = {};
 #ifdef _WIN32
@@ -165,9 +165,8 @@ class AstcBc3Stats {
         localtime_r(&t, &tm);
 #endif
         std::array<char, 32> out{};
-        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
-                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
-                 tm.tm_sec, ms);
+        snprintf(out.data(), out.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03d", tm.tm_year + 1900,
+                 tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
         return out;
     }
 
