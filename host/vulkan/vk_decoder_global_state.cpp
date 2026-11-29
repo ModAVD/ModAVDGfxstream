@@ -11071,12 +11071,13 @@ class VkDecoderGlobalState::Impl {
         pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
     }
 
-    // MAS local (ModAVD/ModAVD#254): keeps only the features `other` has as well.
+    // MAS local (ModAVD/ModAVD#254): keeps only the optimal tiling features `other` has as well.
+    // Only VK_IMAGE_TILING_OPTIMAL images are ever stored as BC3 (decideAstcBc3), so the linear
+    // and buffer features stay what mode 0 reports: with mode 2 the default, what a guest is
+    // told changes only where it has to.
     static void intersectFormatProperties(VkFormatProperties* pFormatProp,
                                           const VkFormatProperties& other) {
-        pFormatProp->linearTilingFeatures &= other.linearTilingFeatures;
         pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
-        pFormatProp->bufferFeatures &= other.bufferFeatures;
     }
     static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
                                           const VkFormatProperties& other) {

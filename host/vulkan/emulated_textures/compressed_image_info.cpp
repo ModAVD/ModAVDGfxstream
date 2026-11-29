@@ -448,7 +448,7 @@ void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
     AstcBc3Stats& stats = AstcBc3Stats::get();
     if (stats.firstSeen(mCompressedFormat, mImageType, mAstcBc3.reason)) {
         GFXSTREAM_INFO(
-            "MAS: emulated texture %s %s -> %s (%s; ANDROID_EMU_VK_ASTC_BC3=%s) first image "
+            "MAS: emulated texture %s %s -> %s (%s; ASTC BC3 mode %s) first image "
             "%ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
             string_VkFormat(mCompressedFormat), string_VkImageType(mImageType),
             string_VkFormat(mOutputFormat), string_AstcBc3Reason(mAstcBc3.reason),

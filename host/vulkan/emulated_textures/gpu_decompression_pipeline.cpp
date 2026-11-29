@@ -266,6 +266,17 @@ AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decisio
     return decision.bc3 ? AstcDecoder::NewBc3 : activeAstcDecoder;
 }
 
+// static
+bool GpuDecompressionPipelineManager::astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device) {
+    if (!vk || device == VK_NULL_HANDLE) return false;
+    GpuDecompressionPipelineManager manager(vk, device);
+    // Every ASTC format shares the one AstcToBc3_2D shader and the ASTC pipeline layout.
+    const bool built = manager.get(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D,
+                                   AstcDecoder::NewBc3) != nullptr;
+    manager.clear();
+    return built;
+}
+
 GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch* vk,
                                                                  VkDevice device)
     : mVk(vk), mDevice(device) {}

@@ -115,6 +115,12 @@ class GpuDecompressionPipelineManager {
     // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
     static AstcDecoder astcDecoderFor(const AstcBc3Decision& decision);
 
+    // MAS local (ModAVD/ModAVD#254): builds the 2D AstcToBc3 pipeline (the one mode 2 uses) once
+    // on `device` and destroys it again. False if the driver does not build it: the host check
+    // (astcBc3MissingHostSupport) only looks at what the driver reports, and a BC3 image whose
+    // pipeline fails is never decoded. Called once at startup, before any BC3 image.
+    static bool astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device);
+
     GpuDecompressionPipelineManager(VulkanDispatch* vk, VkDevice device);
 
     // Returns the cached pipeline for the decompression of a given image format and type.

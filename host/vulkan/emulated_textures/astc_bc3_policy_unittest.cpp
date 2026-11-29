@@ -126,19 +126,192 @@ TEST(AstcBc3Policy, OutputFormatKeepsSrgb) {
 
 TEST(AstcBc3Policy, ParseMode) {
     AstcBc3Mode mode = AstcBc3Mode::All;
-    EXPECT_TRUE(parseAstcBc3Mode("", &mode));
-    EXPECT_EQ(mode, AstcBc3Mode::Off);
     EXPECT_TRUE(parseAstcBc3Mode("0", &mode));
     EXPECT_EQ(mode, AstcBc3Mode::Off);
     EXPECT_TRUE(parseAstcBc3Mode("1", &mode));
     EXPECT_EQ(mode, AstcBc3Mode::All);
     EXPECT_TRUE(parseAstcBc3Mode("2", &mode));
     EXPECT_EQ(mode, AstcBc3Mode::ColorOnly);
-    for (const char* bad : {"all", "srgb", "yes", "-1", "1 ", "9", "02"}) {
+    // Unset is not a value: astcBc3SettingFromEnv() turns it into the default.
+    for (const char* bad : {"", "all", "srgb", "yes", "off", "-1", "1 ", " 2", "9", "02", "3"}) {
         mode = AstcBc3Mode::All;
         EXPECT_FALSE(parseAstcBc3Mode(bad, &mode)) << bad;
         EXPECT_EQ(mode, AstcBc3Mode::Off) << bad;
     }
+}
+
+// Unset (or empty) is the safe tier, mode 2; =0 is the way back to RGBA8 for everything.
+TEST(AstcBc3Policy, SettingFromEnv) {
+    EXPECT_EQ(kAstcBc3DefaultMode, AstcBc3Mode::ColorOnly);
+    auto s = astcBc3SettingFromEnv("");
+    EXPECT_EQ(s.mode, AstcBc3Mode::ColorOnly);
+    EXPECT_EQ(s.source, AstcBc3ModeSource::Default);
+    s = astcBc3SettingFromEnv("0");
+    EXPECT_EQ(s.mode, AstcBc3Mode::Off);
+    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
+    s = astcBc3SettingFromEnv("1");
+    EXPECT_EQ(s.mode, AstcBc3Mode::All);
+    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
+    s = astcBc3SettingFromEnv("2");
+    EXPECT_EQ(s.mode, AstcBc3Mode::ColorOnly);
+    EXPECT_EQ(s.source, AstcBc3ModeSource::Env);
+    // Unknown values are not the default: they are the old behaviour.
+    for (const char* bad : {"all", "on", "off", "true", "-1", "1 ", " 2", "02", "3"}) {
+        s = astcBc3SettingFromEnv(bad);
+        EXPECT_EQ(s.mode, AstcBc3Mode::Off) << bad;
+        EXPECT_EQ(s.source, AstcBc3ModeSource::EnvUnknown) << bad;
+        EXPECT_EQ(s.value, bad);
+    }
+}
+
+// The default decides every image exactly as =2 does.
+TEST(AstcBc3Policy, DefaultDecidesLikeColorOnly) {
+    const AstcBc3Mode def = astcBc3SettingFromEnv("").mode;
+    for (const auto& f : allAstcFormats()) {
+        for (VkFormat format : {f.unorm, f.srgb}) {
+            std::vector<AstcBc3ImageDesc> images;
+            images.push_back(colourTexture(format));
+            auto d = colourTexture(format);
+            d.extent = {70, 70, 1};
+            d.mipLevels = 7;
+            images.push_back(d);
+            d = colourTexture(format);
+            d.arrayLayers = 6;
+            d.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            images.push_back(d);
+            d = colourTexture(format);
+            d.imageType = VK_IMAGE_TYPE_3D;
+            images.push_back(d);
+            d = colourTexture(format);
+            d.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            images.push_back(d);
+            for (const auto& image : images) {
+                for (bool edges : {false, true}) {
+                    AstcBc3Options options;
+                    options.excludeEdgeBlocks = edges;
+                    const auto a = decideAstcBc3(def, image, options);
+                    const auto b = decideAstcBc3(AstcBc3Mode::ColorOnly, image, options);
+                    EXPECT_EQ(a.bc3, b.bc3) << format;
+                    EXPECT_EQ(a.reason, b.reason) << format;
+                }
+            }
+        }
+        EXPECT_EQ(astcBc3PossibleForFormat(def, f.srgb),
+                  astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
+        EXPECT_EQ(astcBc3PossibleForFormat(def, f.unorm),
+                  astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.unorm));
+    }
+}
+
+TEST(AstcBc3Policy, ConfigBlocker) {
+    // Off is never blocked, whatever the configuration.
+    EXPECT_EQ(astcBc3ConfigBlocker(AstcBc3Mode::Off, false, true), "");
+    for (AstcBc3Mode mode : {AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
+        EXPECT_EQ(astcBc3ConfigBlocker(mode, true, false), "");
+        EXPECT_NE(astcBc3ConfigBlocker(mode, false, false).find("not emulated on the GPU"),
+                  std::string::npos);
+        EXPECT_NE(astcBc3ConfigBlocker(mode, true, true).find("VulkanSnapshots"),
+                  std::string::npos);
+    }
+}
+
+// What initFeatures does with the setting: the host is asked only for a mode the configuration
+// allows, and any "no" gives Off, the same mode =0 gives.
+TEST(AstcBc3Policy, Resolve) {
+    int asked = 0;
+    auto hostOk = [&asked]() -> std::string {
+        ++asked;
+        return "";
+    };
+    auto hostLacks = [&asked]() -> std::string {
+        ++asked;
+        return "subgroupSize >= 16 (have 8)";
+    };
+    std::string blocker;
+    bool hostRefused = true;
+
+    // Unset: mode 2 on a host that can.
+    auto def = astcBc3SettingFromEnv("");
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, &blocker, &hostRefused),
+              AstcBc3Mode::ColorOnly);
+    EXPECT_EQ(blocker, "");
+    EXPECT_FALSE(hostRefused);
+    EXPECT_EQ(asked, 1);
+
+    // Unset on a host that cannot: Off, said why, the host was asked.
+    asked = 0;
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, &blocker, &hostRefused),
+              AstcBc3Mode::Off);
+    EXPECT_EQ(blocker, "this GPU lacks: subgroupSize >= 16 (have 8)");
+    EXPECT_TRUE(hostRefused);
+    EXPECT_EQ(asked, 1);
+
+    // =0: Off without asking the host at all, even on one that could.
+    asked = 0;
+    const auto off = astcBc3SettingFromEnv("0");
+    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, &blocker, &hostRefused),
+              AstcBc3Mode::Off);
+    EXPECT_EQ(blocker, "");
+    EXPECT_FALSE(hostRefused);
+    // An unknown value: the same.
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, &blocker,
+                                 &hostRefused),
+              AstcBc3Mode::Off);
+    EXPECT_EQ(blocker, "");
+    EXPECT_EQ(asked, 0);
+
+    // CPU decoding / no emulation, and VulkanSnapshots: Off before the host is asked.
+    for (const auto& s : {def, astcBc3SettingFromEnv("1"), astcBc3SettingFromEnv("2")}) {
+        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, &blocker, &hostRefused),
+                  AstcBc3Mode::Off);
+        EXPECT_NE(blocker, "");
+        EXPECT_FALSE(hostRefused);
+        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, &blocker, &hostRefused),
+                  AstcBc3Mode::Off);
+        EXPECT_NE(blocker.find("VulkanSnapshots"), std::string::npos);
+        EXPECT_FALSE(hostRefused);
+    }
+    EXPECT_EQ(asked, 0);
+
+    // =1 and =2 mean what they did.
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, &blocker,
+                                 &hostRefused),
+              AstcBc3Mode::All);
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, &blocker,
+                                 &hostRefused),
+              AstcBc3Mode::ColorOnly);
+    // No host check given: refused, never on by accident.
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, &blocker, &hostRefused),
+              AstcBc3Mode::Off);
+    EXPECT_TRUE(hostRefused);
+}
+
+// The startup line, word for word (problem reports and the device test scripts go by it).
+TEST(AstcBc3Policy, ModeLine) {
+    const std::string two =
+        "MAS: GPU ASTC emulation, ASTC BC3 mode 2 (only SRGB colour textures that are safe as BC3, "
+        "the rest RGBA8)";
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv(""), AstcBc3Mode::ColorOnly, ""),
+              two + ", from the default (ANDROID_EMU_VK_ASTC_BC3 unset)");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("2"), AstcBc3Mode::ColorOnly, ""),
+              two + ", from ANDROID_EMU_VK_ASTC_BC3=2");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("0"), AstcBc3Mode::Off, ""),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=0");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("1"), AstcBc3Mode::All, ""),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 1 (every ASTC image, 0.43.0 behaviour), "
+              "from ANDROID_EMU_VK_ASTC_BC3=1");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("yes"), AstcBc3Mode::Off, ""),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), ANDROID_EMU_VK_ASTC_BC3=yes is not "
+              "0, 1 or 2 and is taken as 0");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv(""), AstcBc3Mode::Off,
+                              "this GPU lacks: textureCompressionBC"),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from the default "
+              "(ANDROID_EMU_VK_ASTC_BC3 unset); mode 2 not used: this GPU lacks: "
+              "textureCompressionBC");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("1"), AstcBc3Mode::Off,
+                              "ASTC is not emulated on the GPU"),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=1; "
+              "mode 1 not used: ASTC is not emulated on the GPU");
 }
 
 TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
@@ -911,10 +1084,15 @@ TEST(AstcBc3Policy, HostCheck) {
     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, goodHost()), "");
     // Off needs nothing, not even a GPU that has anything.
     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::Off, AstcBc3HostCaps{}), "");
-    // An unknown minimum (no subgroup size control) is fine; subgroups of 64 are fine.
+    // Subgroups of 64 with a minimum of 32 (the AMD iGPU here) are fine.
     auto c = goodHost();
-    c.minSubgroupSize = 0;
+    c.minSubgroupSize = 32;
     c.subgroupSize = 64;
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
+    // Exactly 16 is enough.
+    c = goodHost();
+    c.minSubgroupSize = 16;
+    c.subgroupSize = 16;
     EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
     // =2 never makes a BC3_UNORM image.
     c = goodHost();
@@ -943,6 +1121,26 @@ TEST(AstcBc3Policy, HostCheck) {
         {"subgroup clustered",
          [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_CLUSTERED_BIT; }},
         {"minSubgroupSize 8", [](AstcBc3HostCaps* h) { h->minSubgroupSize = 8; }},
+        // Old drivers (no subgroup size control, not 1.3): not known, refused.
+        {"minSubgroupSize (Vulkan 1.3 or VK_EXT_subgroup_size_control)",
+         [](AstcBc3HostCaps* h) { h->minSubgroupSize = 0; }},
+        // Intel: 8..32, refused also when it reports subgroupSize 32.
+        {"minSubgroupSize 8",
+         [](AstcBc3HostCaps* h) {
+             h->subgroupSize = 32;
+             h->minSubgroupSize = 8;
+         }},
+        {"BC3_SRGB sampled, filtered, blitted from",
+         [](AstcBc3HostCaps* h) { h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_BLIT_SRC_BIT; }},
+        // No BC at all (the features come back 0).
+        {"BC3_SRGB sampled",
+         [](AstcBc3HostCaps* h) {
+             h->textureCompressionBC = false;
+             h->bc3SrgbFeatures = 0;
+             h->bc3UnormFeatures = 0;
+             h->bc3SrgbImage = false;
+             h->bc3UnormImage = false;
+         }},
         {"textureCompressionBC", [](AstcBc3HostCaps* h) { h->textureCompressionBC = false; }},
         {"BC3_SRGB sampled",
          [](AstcBc3HostCaps* h) {

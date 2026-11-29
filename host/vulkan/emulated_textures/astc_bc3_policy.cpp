@@ -246,7 +246,7 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
         case AstcBc3Reason::NotAstc:
             return "not ASTC, own decoder";
         case AstcBc3Reason::ModeOff:
-            return "ANDROID_EMU_VK_ASTC_BC3 off";
+            return "ASTC BC3 mode 0";
         case AstcBc3Reason::ModeAll:
             return "ANDROID_EMU_VK_ASTC_BC3=1 transcodes every ASTC image";
         case AstcBc3Reason::Transcoded:
@@ -275,7 +275,7 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
 }
 
 bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
-    if (value.empty() || value == "0") {
+    if (value == "0") {
         *mode = AstcBc3Mode::Off;
         return true;
     }
@@ -289,6 +289,86 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
     }
     *mode = AstcBc3Mode::Off;
     return false;
+}
+
+AstcBc3Setting astcBc3SettingFromEnv(const std::string& value) {
+    AstcBc3Setting setting;
+    setting.value = value;
+    if (value.empty()) {
+        setting.mode = kAstcBc3DefaultMode;
+        setting.source = AstcBc3ModeSource::Default;
+    } else if (parseAstcBc3Mode(value, &setting.mode)) {
+        setting.source = AstcBc3ModeSource::Env;
+    } else {
+        // Unknown: the old behaviour, not the default. Whoever set it meant something other
+        // than the default, and 0 is the path every build before the default ran.
+        setting.mode = AstcBc3Mode::Off;
+        setting.source = AstcBc3ModeSource::EnvUnknown;
+    }
+    return setting;
+}
+
+std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots) {
+    if (mode == AstcBc3Mode::Off) return "";
+    if (!gpuAstcEmulation) return "ASTC is not emulated on the GPU";
+    if (vulkanSnapshots) return "VulkanSnapshots is on (snapshots cannot hold BC3 images)";
+    return "";
+}
+
+AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
+                               bool vulkanSnapshots,
+                               const std::function<std::string()>& hostMissing,
+                               std::string* blocker, bool* hostRefused) {
+    *blocker = astcBc3ConfigBlocker(setting.mode, gpuAstcEmulation, vulkanSnapshots);
+    *hostRefused = false;
+    if (setting.mode == AstcBc3Mode::Off) return AstcBc3Mode::Off;
+    if (!blocker->empty()) return AstcBc3Mode::Off;
+    const std::string missing = hostMissing ? hostMissing() : std::string("no host check");
+    if (!missing.empty()) {
+        *blocker = "this GPU lacks: " + missing;
+        *hostRefused = true;
+        return AstcBc3Mode::Off;
+    }
+    return setting.mode;
+}
+
+namespace {
+
+// "2" for the mode's value in the line: string_AstcBc3Mode() starts with it.
+const char* modeNumber(AstcBc3Mode mode) {
+    switch (mode) {
+        case AstcBc3Mode::Off:
+            return "0";
+        case AstcBc3Mode::All:
+            return "1";
+        case AstcBc3Mode::ColorOnly:
+            return "2";
+    }
+    return "?";
+}
+
+}  // namespace
+
+std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
+                            const std::string& blocker) {
+    std::string line = "MAS: GPU ASTC emulation, ASTC BC3 mode ";
+    line += string_AstcBc3Mode(used);
+    switch (setting.source) {
+        case AstcBc3ModeSource::Default:
+            line += ", from the default (ANDROID_EMU_VK_ASTC_BC3 unset)";
+            break;
+        case AstcBc3ModeSource::Env:
+            line += ", from ANDROID_EMU_VK_ASTC_BC3=" + setting.value;
+            break;
+        case AstcBc3ModeSource::EnvUnknown:
+            line += ", ANDROID_EMU_VK_ASTC_BC3=" + setting.value +
+                    " is not 0, 1 or 2 and is taken as 0";
+            break;
+    }
+    if (!blocker.empty()) {
+        line += std::string("; mode ") + modeNumber(setting.mode) + " not used: " + blocker;
+    }
+    return line;
 }
 
 std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps) {
@@ -320,21 +400,31 @@ std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& c
             }
         }
     }
-    if (caps.minSubgroupSize != 0 && caps.minSubgroupSize < 16) {
+    // Not known: a driver without subgroup size control is an old one, and nothing says its
+    // compute shaders get 16 lanes or more. Refused, it only costs memory (it was allowed
+    // while =1 / =2 had to be set by hand).
+    if (caps.minSubgroupSize == 0) {
+        add("minSubgroupSize (Vulkan 1.3 or VK_EXT_subgroup_size_control)");
+    } else if (caps.minSubgroupSize < 16) {
         add("compute subgroups of at least 16 lanes (minSubgroupSize " +
             std::to_string(caps.minSubgroupSize) + ")");
     }
     if (!caps.textureCompressionBC) add("textureCompressionBC");
+    // BLIT_SRC: the guest is told ASTC can be blitted from (with BC3 possible, the reported
+    // features are the intersection of the RGBA8 and the BC3 ones), and a blit reads the output
+    // image. The spec makes all of these mandatory for BC formats when textureCompressionBC is
+    // reported, so this only refuses drivers that break that.
     constexpr VkFormatFeatureFlags kBc3Features =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((caps.bc3SrgbFeatures & kBc3Features) != kBc3Features) {
-        add("BC3_SRGB sampled, filtered and copied");
+        add("BC3_SRGB sampled, filtered, blitted from and copied");
     }
     if (!caps.bc3SrgbImage) add("BC3_SRGB storage + block texel view images");
     if (mode == AstcBc3Mode::All) {
         if ((caps.bc3UnormFeatures & kBc3Features) != kBc3Features) {
-            add("BC3_UNORM sampled, filtered and copied");
+            add("BC3_UNORM sampled, filtered, blitted from and copied");
         }
         if (!caps.bc3UnormImage) add("BC3_UNORM storage + block texel view images");
     }

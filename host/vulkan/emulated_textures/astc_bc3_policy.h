@@ -22,33 +22,82 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace gfxstream {
 namespace host {
 namespace vk {
 
-// Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup):
+// Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup, VkEmulation::initFeatures):
 enum class AstcBc3Mode {
-    // Unset or 0: every emulated ASTC image is decoded to RGBA8.
+    // 0: every emulated ASTC image is decoded to RGBA8, the behaviour before ColorOnly became the
+    // default. Also what an unknown value gives, and what any mode falls back to when the host
+    // or the configuration cannot run it (astcBc3ConfigBlocker, astcBc3MissingHostSupport).
     Off,
     // 1: every emulated ASTC image is transcoded to BC3, whatever its format, type or layer
     // count. This is the behaviour of 0.43.0, kept unchanged for comparison; it is known to give
     // wrong pictures (ModAVD/ModAVD#254).
     All,
-    // 2: only images that are safe to store as BC3 are transcoded, every other ASTC image is
-    // decoded to RGBA8 as with Off. See decideAstcBc3() for the conditions.
+    // 2, and the default (unset or empty): only images that are safe to store as BC3 are
+    // transcoded, every other ASTC image is decoded to RGBA8 as with Off. See decideAstcBc3() for
+    // the conditions.
     ColorOnly,
 };
+
+// The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.
+constexpr AstcBc3Mode kAstcBc3DefaultMode = AstcBc3Mode::ColorOnly;
+
+// Where the requested mode came from; the startup line says it (problem reports go by it).
+enum class AstcBc3ModeSource {
+    Default,     // ANDROID_EMU_VK_ASTC_BC3 unset or empty: kAstcBc3DefaultMode
+    Env,         // "0", "1" or "2"
+    EnvUnknown,  // any other value: Off (the old behaviour), with a warning
+};
+
+struct AstcBc3Setting {
+    AstcBc3Mode mode = AstcBc3Mode::Off;  // requested, before the configuration and host checks
+    AstcBc3ModeSource source = AstcBc3ModeSource::Default;
+    std::string value;  // the variable's value as read, for the log line
+};
+
+// ANDROID_EMU_VK_ASTC_BC3's value (empty when unset) -> the requested mode and its source.
+AstcBc3Setting astcBc3SettingFromEnv(const std::string& value);
+
+// Why `mode` cannot be used whatever the GPU offers, "" if it can (always "" for Off):
+//   - the ASTC emulation does not run on the GPU (`gpuAstcEmulation` false). With CPU decoding
+//     the RGBA8 the CPU decodes would be copied into the BC3 image; with no emulation there is
+//     nothing to transcode.
+//   - VulkanSnapshots is on (`vulkanSnapshots`): a snapshot saves the output image, and BC
+//     formats have no snapshot transfer info, so BC3 images would come back undefined, and a
+//     snapshot saved with another mode would be read out of step.
+std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots);
+
+// The mode VkEmulation::initFeatures sets: setting.mode, or Off if astcBc3ConfigBlocker() or
+// the host says no. `hostMissing` is only called for mode 1 / 2 that the configuration allows
+// (it queries the GPU and builds the pipeline) and returns what the host lacks, "" for nothing.
+// `blocker` gets why setting.mode was not used ("" if it was), `hostRefused` whether the host
+// was the reason (logged as a warning).
+AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
+                               bool vulkanSnapshots,
+                               const std::function<std::string()>& hostMissing,
+                               std::string* blocker, bool* hostRefused);
+
+// The one startup line that says which mode is used and where it came from, for example
+//   MAS: GPU ASTC emulation, ASTC BC3 mode 2 (...), from the default (ANDROID_EMU_VK_ASTC_BC3
+//   unset)
+// `used` is the mode after the checks; `blocker` is why setting.mode was not used ("" if it was).
+std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
+                            const std::string& blocker);
 
 // Why an image got the decoder it got. One value per image: the first condition that decided it.
 enum class AstcBc3Reason {
     NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
-    ModeOff,  // ANDROID_EMU_VK_ASTC_BC3 unset or 0
+    ModeOff,  // mode 0: =0, an unknown value, or the requested mode could not be used here
     ModeAll,  // ANDROID_EMU_VK_ASTC_BC3=1: every ASTC image
-    // ANDROID_EMU_VK_ASTC_BC3=2, transcoded: met every condition.
+    // mode 2 (=2 or the default), transcoded: met every condition.
     Transcoded,
-    // ANDROID_EMU_VK_ASTC_BC3=2, kept RGBA8 because of:
+    // mode 2, kept RGBA8 because of:
     UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
     NotImage2D,   // 1D or 3D image
     MultiLayer,   // more than one array layer (cube maps too)
@@ -150,7 +199,7 @@ struct AstcBc3HostCaps {
     VkShaderStageFlags subgroupStages = 0;
     VkSubgroupFeatureFlags subgroupOperations = 0;
     // VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize, 0 if not known (no
-    // VK_EXT_subgroup_size_control and not Vulkan 1.3).
+    // VK_EXT_subgroup_size_control and not Vulkan 1.3). Not known is refused.
     uint32_t minSubgroupSize = 0;
     bool textureCompressionBC = false;  // VkPhysicalDeviceFeatures, as reported
     // optimalTilingFeatures of BC3_UNORM / BC3_SRGB and of R32G32B32A32_UINT (the write view)
@@ -168,10 +217,13 @@ struct AstcBc3HostCaps {
 // separated, for the log line). What astc_to_bc3.comp needs: SPIR-V 1.3 (Vulkan 1.1), the
 // GroupNonUniform, GroupNonUniformShuffle and GroupNonUniformClustered capabilities in compute
 // shaders, and subgroups of at least 16 lanes, always (clusters of 16 lanes are one 4x4 block;
-// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too).
-// What the output image needs: BC3 sampled with linear filtering and copied, BC3 images that
-// can be created STORAGE + EXTENDED_USAGE + BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT
-// storage images. =2 only uses BC3_SRGB, =1 both BC3 formats; Off needs nothing.
+// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too,
+// and so is one that does not say its minimum: no Vulkan 1.3 and no
+// VK_EXT_subgroup_size_control, old drivers). What the output image needs: BC3 sampled with
+// linear filtering, blitted from (the guest blits from the image itself, which is the BC3 one)
+// and copied, BC3 images that can be created STORAGE + EXTENDED_USAGE +
+// BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT storage images. =2 only uses BC3_SRGB, =1
+// both BC3 formats; Off needs nothing.
 std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps);
 
 // Parses ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES: empty and "0" give false, "1" true. Returns false
@@ -186,8 +238,9 @@ VkFormat astcOutputFormat(VkFormat format, bool bc3);
 const char* string_AstcBc3Mode(AstcBc3Mode mode);
 const char* string_AstcBc3Reason(AstcBc3Reason reason);
 
-// Parses ANDROID_EMU_VK_ASTC_BC3. Empty and "0" give Off, "1" All, "2" ColorOnly. Returns false
-// (and sets Off) for a value it does not know.
+// Parses an explicit ANDROID_EMU_VK_ASTC_BC3 value: "0" gives Off, "1" All, "2" ColorOnly.
+// Returns false (and sets Off) for anything else, the empty string too: unset is not a value,
+// astcBc3SettingFromEnv() turns it into kAstcBc3DefaultMode.
 bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);
 
 }  // namespace vk

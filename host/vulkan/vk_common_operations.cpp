@@ -1825,43 +1825,55 @@ void VkEmulation::initFeatures(Features features) {
     mUseDeferredCommands = features.deferredCommands;
     mUseCreateResourcesWithRequirements = features.createResourceWithRequirements;
     mGuestRenderDoc = std::move(features.guestRenderDoc);
-    // MAS (Endfield, 10-16), off by default: ANDROID_EMU_VK_ASTC_BC3=1 makes the GPU ASTC
-    // emulation transcode into BC3 instead of RGBA8, a quarter of the decompressed texture memory
-    // (the emulated image keeps the raw ASTC blocks next to it either way). Which images is
-    // decided per image (astc_bc3_policy.h, ModAVD/ModAVD#254):
+    // MAS (Endfield, 10-16; ModAVD/ModAVD#254): the GPU ASTC emulation can transcode into BC3
+    // instead of RGBA8, a quarter of the decompressed texture memory (the emulated image keeps
+    // the raw ASTC blocks next to it either way). ANDROID_EMU_VK_ASTC_BC3 picks the mode, which
+    // images is decided per image (astc_bc3_policy.h):
+    //   unset / empty: the default, mode 2.
+    //   0: off, every ASTC image RGBA8 (the behaviour before mode 2 was the default; the way
+    //      back). Also what an unknown value gives.
     //   1: every ASTC image, the 0.43.0 behaviour, kept for comparison (wrong pictures).
     //   2: only the images that are safe to store as BC3 (decideAstcBc3), the rest RGBA8.
+    // Modes 1 and 2 are only used when the configuration allows it (astcBc3ConfigBlocker), the
+    // host GPU has what they need (astcBc3MissingHostSupport) and the BC3 pipeline builds;
+    // otherwise mode 0, decided here before any image, so it is all or nothing and the guest
+    // sees exactly what mode 0 shows it.
     {
-        const std::string value =
-            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3");
-        AstcBc3Mode mode = AstcBc3Mode::Off;
-        if (!parseAstcBc3Mode(value, &mode)) {
-            GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
-        }
-        // Before any BC3 image: a host that cannot run astc_to_bc3.comp or hold its output
-        // would get wrong pictures or failed vkCreateImage calls, so it gets RGBA8 for all.
-        if (mode != AstcBc3Mode::Off) {
+        const AstcBc3Setting setting = astcBc3SettingFromEnv(
+            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3"));
+        // A host that cannot run astc_to_bc3.comp or hold its output would get wrong pictures
+        // or failed vkCreateImage calls, so it gets RGBA8 for all. Only asked for mode 1 / 2.
+        auto hostMissing = [&]() -> std::string {
             const AstcBc3HostCaps caps = queryAstcBc3HostCaps(
                 mIvk, mPhysicalDevice,
                 mInstanceSupportsGetPhysicalDeviceProperties2 ? mGetPhysicalDeviceProperties2Func
                                                               : nullptr,
                 mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
-            const std::string missing = astcBc3MissingHostSupport(mode, caps);
-            if (!missing.empty()) {
-                GFXSTREAM_WARNING(
-                    "MAS: ANDROID_EMU_VK_ASTC_BC3=%s not used, this GPU lacks: %s. Every ASTC "
-                    "image is decoded to RGBA8.",
-                    value.c_str(), missing.c_str());
-                mode = AstcBc3Mode::Off;
-            } else {
-                GFXSTREAM_INFO(
-                    "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
-                    "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
-                    caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
-                    caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
+            const std::string missing = astcBc3MissingHostSupport(setting.mode, caps);
+            if (!missing.empty()) return missing;
+            GFXSTREAM_INFO(
+                "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
+                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
+                caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
+                caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
+            if (!GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice)) {
+                return "an AstcToBc3 compute pipeline that builds";
             }
-        }
+            return "";
+        };
+        std::string blocker;
+        bool hostRefused = false;
+        const AstcBc3Mode mode = resolveAstcBc3Mode(
+            setting, mAstcLdrEmulationMode == AstcEmulationMode::Gpu,
+            mFeatures.VulkanSnapshots.enabled(), hostMissing, &blocker, &hostRefused);
         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
+        // The one line that says the mode and where it came from (problem reports go by it).
+        const std::string modeLine = astcBc3ModeLine(setting, mode, blocker);
+        if (hostRefused || setting.source == AstcBc3ModeSource::EnvUnknown) {
+            GFXSTREAM_WARNING("%s", modeLine.c_str());
+        } else {
+            GFXSTREAM_INFO("%s", modeLine.c_str());
+        }
         // The way back for the edge blocks (astc_bc3_policy.h, AstcBc3Options).
         const std::string edges =
             gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES");
@@ -1879,9 +1891,6 @@ void VkEmulation::initFeatures(Features features) {
         if (mode == AstcBc3Mode::All) {
             // Same line as before, so that =1 runs can be compared.
             GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");
-        } else if (mode != AstcBc3Mode::Off) {
-            GFXSTREAM_INFO("MAS: GPU ASTC emulation, ANDROID_EMU_VK_ASTC_BC3=%s",
-                           string_AstcBc3Mode(mode));
         }
     }
     mEnableYcbcrEmulation = features.enableYcbcrEmulation;
