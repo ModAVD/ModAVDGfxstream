@@ -57,7 +57,17 @@ enum class AstcBc3Reason {
     Usage,        // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
     Samples,      // more than one sample
-    EdgeBlocks,   // a mip level's last BC3 block would read past the last ASTC block
+    // a mip level's last BC3 block would read past the last ASTC block without the shader's
+    // clamp; only with AstcBc3Options::excludeEdgeBlocks (the shader clamps its reads now)
+    EdgeBlocks,
+};
+
+// Read once at startup next to the mode.
+struct AstcBc3Options {
+    // ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1: keep images whose edge BC3 blocks reach past the
+    // last ASTC block (see astcBc3BlocksInsideAstcGrid) in RGBA8, as =2 did before the shader
+    // clamped its reads to the level's size. A way back if the clamped edges look wrong.
+    bool excludeEdgeBlocks = false;
 };
 
 // The parts of a VkImageCreateInfo the decision looks at.
@@ -91,10 +101,12 @@ struct AstcBc3Decision {
 // sampled texture: no create
 // flags and no format list (so no views of another format, no cube / array / sparse use),
 // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
-// attachment or storage use, which BC3 cannot have); and every mip level passes
-// astcBc3BlocksInsideAstcGrid(). Whatever is not known to be safe stays RGBA8, which only costs
-// memory.
-AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image);
+// attachment or storage use, which BC3 cannot have). Sizes that are not multiples of 4 are fine:
+// the shader clamps its reads to the level (astcBc3SourceTexel); only with
+// options.excludeEdgeBlocks must every mip level also pass astcBc3BlocksInsideAstcGrid().
+// Whatever is not known to be safe stays RGBA8, which only costs memory.
+AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
+                              const AstcBc3Options& options = {});
 
 // Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
 // image; with ColorOnly an image of such a format can get BC3 or RGBA8, so they have to report
@@ -110,13 +122,26 @@ inline bool isAstcLdr(VkFormat format) { return isAstcLdrSrgb(format) || isAstcL
 VkExtent2D astcBlockExtent(VkFormat format);
 
 // The BC3 shader decodes all 16 pixels of every 4x4 block, also the ones past the edge of the
-// image, and uses them to pick the block's endpoints. A pixel past the last ASTC block reads
-// outside the image that holds the ASTC blocks (zeros with robustness: an all-zero ASTC block
-// decodes to the magenta error colour), which pulls the endpoints of the whole edge block off.
-// True if this cannot happen at any of the mip levels: for each level,
-// roundUp(width, 4) <= roundUp(width, blockWidth), and the same for the height. Always true
-// for power-of-two sizes and for 4x4, 8x8 and 12x12 blocks.
+// image, and uses them to pick the block's endpoints. Without a clamp a pixel past the last ASTC
+// block reads outside the image that holds the ASTC blocks (zeros with robustness: an all-zero
+// ASTC block decodes to the magenta error colour), which pulls the endpoints of the whole edge
+// block off. True if this cannot happen at any of the mip levels even without the clamp: for
+// each level, roundUp(width, 4) <= roundUp(width, blockWidth), and the same for the height.
+// Always true for power-of-two sizes and for 4x4, 8x8 and 12x12 blocks. Only used with
+// AstcBc3Options::excludeEdgeBlocks now.
 bool astcBc3BlocksInsideAstcGrid(VkExtent3D extent, uint32_t mipLevels, VkExtent2D astcBlock);
+
+// The column (or row) the BC3 shader decodes for position `pos` of a mip level `size` pixels
+// wide (or high): astc_to_bc3.comp's decodeRGBA() does texelPos = min(texelPos, mipSize - 1),
+// so the edge blocks repeat the last column / row. `size` is at least 1. The C++ copy exists for
+// the unit tests; keep the two the same.
+inline uint32_t astcBc3SourceTexel(uint32_t pos, uint32_t size) {
+    return pos < size ? pos : size - 1;
+}
+
+// Parses ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES: empty and "0" give false, "1" true. Returns false
+// (and sets false) for a value it does not know.
+bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude);
 
 // The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB /
 // BC3_UNORM when transcoded, R8G8B8A8_SRGB / R8G8B8A8_UNORM when decoded; the sRGB-ness always

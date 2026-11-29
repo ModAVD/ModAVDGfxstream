@@ -58,6 +58,7 @@
 //     otherwise it will give wrong results.
 //
 //   - TODO(gregschlom): Check if the results are correct for image sizes that aren't multiples of 4
+//     MAS local (ModAVD/ModAVD#254): decodeRGBA() clamps to the level's size, see there.
 
 #version 450 core
 #include "AstcDecompressor.glsl"
@@ -80,11 +81,19 @@ layout(push_constant) uniform imagInfo {
     uvec2 blockSize;
     uint baseLayer;
     uint smallBlock;  // TODO(gregschlom) Remove this once we remove the old decoder.
+    // MAS local (ModAVD/ModAVD#254): width and height in pixels of the mip level being decoded.
+    uvec2 mipSize;
 }
 u_pushConstant;
 
 // Decodes an ASTC-encoded pixel at `texelPos` to RGBA
 uvec4 decodeRGBA(uvec2 texelPos, uint layer) {
+    // MAS local (ModAVD/ModAVD#254): when the size of the level is not a multiple of 4, the 4x4
+    // blocks at the right and bottom edges reach past the image, and with 5x5 / 6x6 / 10x10 ...
+    // ASTC blocks also past the last ASTC block (a read outside srcImage, which decodes to the
+    // error colour and pulls the endpoints of the whole edge block off). Repeat the last column
+    // and row there instead, like CPU BC encoders do: every pixel then comes from the image.
+    texelPos = min(texelPos, u_pushConstant.mipSize - 1);
     uvec2 blockPos = texelPos / u_pushConstant.blockSize;
     uvec2 posInBlock = texelPos % u_pushConstant.blockSize;
 

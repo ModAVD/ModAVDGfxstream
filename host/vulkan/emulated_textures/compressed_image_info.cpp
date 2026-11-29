@@ -231,7 +231,8 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
                                          GpuDecompressionPipelineManager* pipelineManager)
     : mCompressedFormat(createInfo.format),
       mAstcBc3(decideAstcBc3(GpuDecompressionPipelineManager::astcBc3Mode(),
-                             astcBc3ImageDesc(createInfo))),
+                             astcBc3ImageDesc(createInfo),
+                             GpuDecompressionPipelineManager::astcBc3Options())),
       mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
       mGuestUsage(createInfo.usage),
       mGuestFlags(createInfo.flags),
@@ -774,6 +775,7 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                           mDecompPipeline->pipeline());
     uint32_t dispatchZ = mExtent.depth == 1 ? range.layerCount : mExtent.depth;
     bool perPixel = false;  // Whether the shader operates per compressed block or per pixel
+    AstcPushConstant astcPushConstant = {};
     if (isEtc2()) {
         const Etc2PushConstant pushConstant = {
             .compFormat = (uint32_t)mCompressedFormat,
@@ -796,12 +798,10 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
             default:
                 break;
         }
-        const AstcPushConstant pushConstant = {
-            .blockSize = {mBlock.width, mBlock.height},
-            .baseLayer = mExtent.depth == 1 ? range.baseArrayLayer : 0,
-            .smallBlock = smallBlock};
-        vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(),
-                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstant), &pushConstant);
+        // Pushed per mip level below: mipSize changes with the level.
+        astcPushConstant = {.blockSize = {mBlock.width, mBlock.height},
+                            .baseLayer = mExtent.depth == 1 ? range.baseArrayLayer : 0,
+                            .smallBlock = smallBlock};
         // The old shader is per-block, the new shaders are per-pixel
         perPixel = mAstcDecoder != AstcDecoder::Old;
     }
@@ -812,6 +812,15 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
         vk->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     mDecompPipeline->pipelineLayout(), 0, 1,
                                     mDecompDescriptorSets.data() + i, 0, nullptr);
+        if (isAstc()) {
+            // MAS local (ModAVD/ModAVD#254): the BC3 shader clamps its reads to this level's size.
+            const VkExtent3D level = mipmapExtent(i);
+            astcPushConstant.mipSize[0] = level.width;
+            astcPushConstant.mipSize[1] = level.height;
+            vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(),
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(astcPushConstant),
+                                   &astcPushConstant);
+        }
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
         vk->vkCmdDispatch(commandBuffer, ceil_div(extent.width, 8), ceil_div(extent.height, 8),
                           dispatchZ);

@@ -155,7 +155,8 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
     return desc;
 }
 
-AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
+AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
+                              const AstcBc3Options& options) {
     if (!isAstcLdr(image.format)) return {false, AstcBc3Reason::NotAstc};
     switch (mode) {
         case AstcBc3Mode::Off:
@@ -203,9 +204,13 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image) {
     if (image.usage & ~kPlainUsage) return {false, AstcBc3Reason::Usage};
     if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
     if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
-    // Edge blocks of sizes that are not multiples of 4 (5x5 / 6x6 / 10x10 ... blocks only): the
-    // shader cannot be rebuilt here to clamp its reads, so such images are kept out instead.
-    if (!astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels,
+    // Edge blocks of sizes that are not multiples of 4: no longer a reason. The shader clamps its
+    // reads to the level's size (astcBc3SourceTexel), so the pixels of an edge block past the
+    // image repeat the last column / row and never read past the last ASTC block. In
+    // Arknights: Endfield this was 925 SRGB images / 224 MB on 11-29. The old rule stays behind
+    // ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1.
+    if (options.excludeEdgeBlocks &&
+        !astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels,
                                      astcBlockExtent(image.format))) {
         return {false, AstcBc3Reason::EdgeBlocks};
     }
@@ -263,7 +268,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
         case AstcBc3Reason::Samples:
             return "multisampled";
         case AstcBc3Reason::EdgeBlocks:
-            return "edge BC3 blocks would read past the ASTC blocks";
+            return "edge BC3 blocks would read past the ASTC blocks, "
+                   "ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1";
     }
     return "unknown";
 }
@@ -283,6 +289,11 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
     }
     *mode = AstcBc3Mode::Off;
     return false;
+}
+
+bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude) {
+    *exclude = value == "1";
+    return value.empty() || value == "0" || value == "1";
 }
 
 }  // namespace vk

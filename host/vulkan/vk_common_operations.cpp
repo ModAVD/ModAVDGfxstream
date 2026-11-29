@@ -1768,6 +1768,20 @@ void VkEmulation::initFeatures(Features features) {
             GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3=%s", value.c_str());
         }
         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
+        // The way back for the edge blocks (astc_bc3_policy.h, AstcBc3Options).
+        const std::string edges =
+            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES");
+        AstcBc3Options options;
+        if (!parseAstcBc3ExcludeEdges(edges, &options.excludeEdgeBlocks)) {
+            GFXSTREAM_WARNING("MAS: ignoring ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=%s",
+                              edges.c_str());
+        }
+        GpuDecompressionPipelineManager::setAstcBc3Options(options);
+        if (mode == AstcBc3Mode::ColorOnly && options.excludeEdgeBlocks) {
+            GFXSTREAM_INFO(
+                "MAS: ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1, images whose edge BC3 blocks "
+                "reach past the ASTC blocks stay RGBA8");
+        }
         if (mode == AstcBc3Mode::All) {
             // Same line as before, so that =1 runs can be compared.
             GFXSTREAM_INFO("MAS: GPU ASTC emulation decodes to BC3 (ANDROID_EMU_VK_ASTC_BC3)");

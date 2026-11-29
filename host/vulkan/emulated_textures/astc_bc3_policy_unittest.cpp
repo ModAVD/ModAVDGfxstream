@@ -183,6 +183,15 @@ AstcBc3Reason colorOnly(const AstcBc3ImageDesc& image) {
     return d.reason;
 }
 
+// =2 with ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1.
+AstcBc3Reason colorOnlyExcludingEdges(const AstcBc3ImageDesc& image) {
+    AstcBc3Options options;
+    options.excludeEdgeBlocks = true;
+    const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image, options);
+    EXPECT_EQ(d.bc3, d.reason == AstcBc3Reason::Transcoded);
+    return d.reason;
+}
+
 // =2 keeps everything that is not a plain sampled texture in RGBA8.
 TEST(AstcBc3Policy, ColorOnlyNeedsAPlainSampledImage) {
     const VkFormat f
@@ -261,7 +270,8 @@ TEST(AstcBc3Policy, ColorOnlyNeedsOneLayer) {
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
 }
 
-// Brute force: do the pixels the BC3 shader decodes for the BC3 blocks of the level (all of
+// Brute force, for the shader without its clamp (what ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES=1
+// guards against): do the pixels the BC3 shader decodes for the BC3 blocks of the level (all of
 // [0, 4 * ceil(w / 4))) all fall in an ASTC block that exists ([0, ceil(w / B)) blocks)?
 bool simulatedInside(uint32_t w, uint32_t h, uint32_t bw, uint32_t bh) {
     const uint32_t astcCols = (w + bw - 1) / bw, astcRows = (h + bh - 1) / bh;
@@ -328,12 +338,76 @@ TEST(AstcBc3Policy, EdgeBlocksKnownSizes) {
     // passes at 96, 48, 24 and 12 but not at 6.
     EXPECT_TRUE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 4, {6, 6}));
     EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({96, 96, 1}, 5, {6, 6}));
+    // That image is transcoded (the shader clamps), and kept RGBA8 only with the way back.
     auto image = colourTexture(VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 96, 96);
-    EXPECT_EQ(colorOnly(image), AstcBc3Reason::EdgeBlocks);
-    // 1920x1080 with 8x8 blocks is fine.
+    EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+    EXPECT_EQ(colorOnlyExcludingEdges(image), AstcBc3Reason::EdgeBlocks);
+    // 1920x1080 with 8x8 blocks is fine either way.
     image = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 1920, 1080);
     EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded);
+    EXPECT_EQ(colorOnlyExcludingEdges(image), AstcBc3Reason::Transcoded);
     EXPECT_FALSE(astcBc3BlocksInsideAstcGrid({16, 16, 1}, 1, {0, 0}));
+}
+
+// The shader's clamp (decodeRGBA(): texelPos = min(texelPos, mipSize - 1)), position by position
+// over everything a level's dispatch covers (ceil(w / 8) workgroups of 8 pixels, so also whole
+// 4x4 blocks past the image): every pixel read is inside the level, so inside an ASTC block that
+// exists; pixels inside the image read themselves; the ones past it read the last column / row.
+TEST(AstcBc3Policy, ClampedReadsStayInsideTheLevel) {
+    for (const auto& f : allAstcFormats()) {
+        for (uint32_t size = 1; size <= 300; ++size) {
+            const uint32_t astcBlocks = (size + f.w - 1) / f.w;
+            const uint32_t dispatched = (size + 7) / 8 * 8;
+            for (uint32_t pos = 0; pos < dispatched; ++pos) {
+                const uint32_t src = astcBc3SourceTexel(pos, size);
+                ASSERT_LT(src, size) << pos << " of " << size;
+                ASSERT_LT(src / f.w, astcBlocks) << pos << " of " << size << " block " << f.w;
+                ASSERT_EQ(src, pos < size ? pos : size - 1) << pos << " of " << size;
+            }
+        }
+    }
+}
+
+// The sizes the old rule kept out (cause-data.md 2.4 and the 11-29 run: Endfield's 925 SRGB
+// images / 224 MB of "edge") are transcoded now, at every mip level; the way back restores the
+// old decision exactly, and only for =2.
+TEST(AstcBc3Policy, ColorOnlyTranscodesSizesThatAreNotMultiplesOfFour) {
+    uint32_t keptOutBefore = 0;
+    for (const auto& f : allAstcFormats()) {
+        for (uint32_t w : {5u, 6u, 9u, 10u, 30u, 96u, 100u, 250u, 1000u, 1366u}) {
+            for (uint32_t h : {5u, 6u, 17u, 96u, 750u}) {
+                const auto image = colourTexture(f.srgb, w, h);
+                const bool inside =
+                    astcBc3BlocksInsideAstcGrid(image.extent, image.mipLevels, {f.w, f.h});
+                EXPECT_EQ(colorOnly(image), AstcBc3Reason::Transcoded) << w << "x" << h;
+                EXPECT_EQ(colorOnlyExcludingEdges(image),
+                          inside ? AstcBc3Reason::Transcoded : AstcBc3Reason::EdgeBlocks)
+                    << w << "x" << h;
+                keptOutBefore += !inside;
+                // =1 and =0 do not look at the option.
+                AstcBc3Options exclude;
+                exclude.excludeEdgeBlocks = true;
+                EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::All, image, exclude).bc3);
+                EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::Off, image, exclude).bc3);
+            }
+        }
+    }
+    EXPECT_GT(keptOutBefore, 0u);  // the list above does hit the old rule
+}
+
+TEST(AstcBc3Policy, ParseExcludeEdges) {
+    bool exclude = true;
+    EXPECT_TRUE(parseAstcBc3ExcludeEdges("", &exclude));
+    EXPECT_FALSE(exclude);
+    EXPECT_TRUE(parseAstcBc3ExcludeEdges("0", &exclude));
+    EXPECT_FALSE(exclude);
+    EXPECT_TRUE(parseAstcBc3ExcludeEdges("1", &exclude));
+    EXPECT_TRUE(exclude);
+    for (const char* bad : {"yes", "true", "2", " 1"}) {
+        exclude = true;
+        EXPECT_FALSE(parseAstcBc3ExcludeEdges(bad, &exclude)) << bad;
+        EXPECT_FALSE(exclude) << bad;
+    }
 }
 
 TEST(AstcBc3Policy, ColorOnlyKeepsUnormInRgba8) {
@@ -742,6 +816,47 @@ TEST(AstcToBc3Encoder, IndependentChannelsAreLost) {
     }
     bc3Decode(shaderEncode(t), d);
     EXPECT_GE(maxAbsDiff(t, d, false), 128u);
+}
+
+// The edge block of a level whose width is 4n + 1 (one column inside the image), as the shader
+// builds it: lane i reads pixel (astcBc3SourceTexel(x, 1), y). With the clamp the block only
+// holds the inside column's two exact colours, which come back exactly; with the old unclamped
+// read the 12 lanes past the edge got the ASTC error colour (magenta, from the all-zero block a
+// robust read returns), which takes an endpoint and leaves the inside pixels approximated.
+TEST(AstcToBc3Encoder, EdgeBlockRepeatsTheLastColumn) {
+    auto exact = [](uint32_t r5, uint32_t g6, uint32_t b5) {
+        return Rgba{(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2), 255};
+    };
+    uint32_t seed = 11;
+    uint32_t worstClamped = 0, worstUnclamped = 0;
+    for (int n = 0; n < 500; ++n) {
+        Rgba column[4];
+        const Rgba c0 = exact(lcg(&seed) % 32, lcg(&seed) % 64, lcg(&seed) % 32);
+        const Rgba c1 = exact(lcg(&seed) % 32, lcg(&seed) % 64, lcg(&seed) % 32);
+        for (auto& c : column) c = (lcg(&seed) >> 16) & 1 ? c0 : c1;
+        Rgba clamped[16], unclamped[16], d[16];
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t x = i % 4, y = i / 4;
+            clamped[i] = column[y];
+            ASSERT_EQ(astcBc3SourceTexel(x, 1), 0u);
+            unclamped[i] = x == 0 ? column[y] : Rgba{255, 0, 255, 255};
+        }
+        auto insideError = [&](const Rgba block[16]) {
+            bc3Decode(shaderEncode(block), d);
+            uint32_t m = 0;
+            for (uint32_t y = 0; y < 4; ++y) {
+                const Rgba& a = d[4 * y];
+                const Rgba& b = column[y];
+                auto diff = [](uint32_t p, uint32_t q) { return p > q ? p - q : q - p; };
+                m = std::max({m, diff(a.r, b.r), diff(a.g, b.g), diff(a.b, b.b), diff(a.a, b.a)});
+            }
+            return m;
+        };
+        worstClamped = std::max(worstClamped, insideError(clamped));
+        worstUnclamped = std::max(worstUnclamped, insideError(unclamped));
+    }
+    EXPECT_EQ(worstClamped, 0u);
+    EXPECT_GT(worstUnclamped, 32u);
 }
 
 TEST(AstcBc3Policy, PossibleForFormat) {

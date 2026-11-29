@@ -40,7 +40,12 @@ struct AstcPushConstant {
     uint32_t blockSize[2];
     uint32_t baseLayer;
     uint32_t smallBlock;
+    // MAS local (ModAVD/ModAVD#254): width and height in pixels of the mip level being decoded.
+    // Only astc_to_bc3.comp reads it (to clamp the edge blocks' reads); the other ASTC shaders
+    // declare the first 16 bytes only, which a larger push constant range allows.
+    uint32_t mipSize[2];
 };
+static_assert(sizeof(AstcPushConstant) == 24, "matches the push constant block of astc_to_bc3.comp");
 
 enum class AstcDecoder{Old, NewRgb, NewBc3};
 
@@ -103,6 +108,8 @@ class GpuDecompressionPipelineManager {
     // MAS local (ModAVD/ModAVD#254): set once at startup from ANDROID_EMU_VK_ASTC_BC3.
     static void setAstcBc3Mode(AstcBc3Mode mode);
     static AstcBc3Mode astcBc3Mode();
+    static void setAstcBc3Options(const AstcBc3Options& options);
+    static AstcBc3Options astcBc3Options();
 
     // The decoder of an ASTC image: NewBc3 if decideAstcBc3() said BC3 for it, the default decoder
     // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.

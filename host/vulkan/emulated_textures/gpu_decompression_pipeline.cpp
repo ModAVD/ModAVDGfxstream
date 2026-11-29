@@ -32,6 +32,7 @@ static AstcDecoder activeAstcDecoder = AstcDecoder::NewRgb;
 
 // MAS local (ModAVD/ModAVD#254): which ASTC images are transcoded to BC3 instead.
 static AstcBc3Mode activeAstcBc3Mode = AstcBc3Mode::Off;
+static AstcBc3Options activeAstcBc3Options = {};
 
 struct ShaderGroup {
     ShaderData shader1D;
@@ -251,6 +252,14 @@ void GpuDecompressionPipelineManager::setAstcBc3Mode(AstcBc3Mode mode) { activeA
 
 // static
 AstcBc3Mode GpuDecompressionPipelineManager::astcBc3Mode() { return activeAstcBc3Mode; }
+
+// static
+void GpuDecompressionPipelineManager::setAstcBc3Options(const AstcBc3Options& options) {
+    activeAstcBc3Options = options;
+}
+
+// static
+AstcBc3Options GpuDecompressionPipelineManager::astcBc3Options() { return activeAstcBc3Options; }
 
 // static
 AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decision& decision) {
