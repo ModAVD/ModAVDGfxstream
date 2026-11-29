@@ -883,6 +883,95 @@ TEST(AstcBc3Policy, Etc2AndEacAreNeverTranscoded) {
     }
 }
 
+// Roughly what the RTX 4070 SUPER here reports (subgroup size control: 32..32).
+AstcBc3HostCaps goodHost() {
+    AstcBc3HostCaps c;
+    c.instanceApiVersion = VK_API_VERSION_1_1;
+    c.deviceApiVersion = VK_API_VERSION_1_3;
+    c.subgroupPropertiesKnown = true;
+    c.subgroupSize = 32;
+    c.subgroupStages = VK_SHADER_STAGE_ALL;
+    c.subgroupOperations = 0xff;
+    c.minSubgroupSize = 32;
+    c.textureCompressionBC = true;
+    const VkFormatFeatureFlags bc =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    c.bc3UnormFeatures = bc;
+    c.bc3SrgbFeatures = bc;
+    c.rgba32uiFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    c.bc3UnormImage = true;
+    c.bc3SrgbImage = true;
+    return c;
+}
+
+TEST(AstcBc3Policy, HostCheck) {
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::All, goodHost()), "");
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, goodHost()), "");
+    // Off needs nothing, not even a GPU that has anything.
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::Off, AstcBc3HostCaps{}), "");
+    // An unknown minimum (no subgroup size control) is fine; subgroups of 64 are fine.
+    auto c = goodHost();
+    c.minSubgroupSize = 0;
+    c.subgroupSize = 64;
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
+    // =2 never makes a BC3_UNORM image.
+    c = goodHost();
+    c.bc3UnormFeatures = 0;
+    c.bc3UnormImage = false;
+    EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, c), "");
+    EXPECT_NE(astcBc3MissingHostSupport(AstcBc3Mode::All, c).find("BC3_UNORM"), std::string::npos);
+
+    // Each missing piece alone refuses both modes and names itself.
+    struct Case {
+        const char* expect;
+        void (*breakIt)(AstcBc3HostCaps*);
+    };
+    const Case cases[] = {
+        {"Vulkan 1.1", [](AstcBc3HostCaps* h) { h->instanceApiVersion = VK_API_VERSION_1_0; }},
+        {"Vulkan 1.1", [](AstcBc3HostCaps* h) { h->deviceApiVersion = VK_API_VERSION_1_0; }},
+        {"subgroup properties", [](AstcBc3HostCaps* h) { h->subgroupPropertiesKnown = false; }},
+        {"subgroupSize >= 16 (have 8)", [](AstcBc3HostCaps* h) { h->subgroupSize = 8; }},
+        {"subgroupSize >= 16 (have 4)", [](AstcBc3HostCaps* h) { h->subgroupSize = 4; }},
+        {"subgroups in compute",
+         [](AstcBc3HostCaps* h) { h->subgroupStages = VK_SHADER_STAGE_FRAGMENT_BIT; }},
+        {"subgroup basic",
+         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_BASIC_BIT; }},
+        {"subgroup shuffle",
+         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_SHUFFLE_BIT; }},
+        {"subgroup clustered",
+         [](AstcBc3HostCaps* h) { h->subgroupOperations &= ~VK_SUBGROUP_FEATURE_CLUSTERED_BIT; }},
+        {"minSubgroupSize 8", [](AstcBc3HostCaps* h) { h->minSubgroupSize = 8; }},
+        {"textureCompressionBC", [](AstcBc3HostCaps* h) { h->textureCompressionBC = false; }},
+        {"BC3_SRGB sampled",
+         [](AstcBc3HostCaps* h) {
+             h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+         }},
+        {"BC3_SRGB sampled",
+         [](AstcBc3HostCaps* h) { h->bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_TRANSFER_DST_BIT; }},
+        {"BC3_SRGB storage", [](AstcBc3HostCaps* h) { h->bc3SrgbImage = false; }},
+        {"R32G32B32A32_UINT", [](AstcBc3HostCaps* h) { h->rgba32uiFeatures = 0; }},
+    };
+    for (const auto& k : cases) {
+        for (AstcBc3Mode mode : {AstcBc3Mode::All, AstcBc3Mode::ColorOnly}) {
+            auto h = goodHost();
+            k.breakIt(&h);
+            const std::string missing = astcBc3MissingHostSupport(mode, h);
+            EXPECT_NE(missing.find(k.expect), std::string::npos)
+                << k.expect << " / got: " << missing;
+        }
+    }
+    // Several at once are all listed, "; " separated (one log line).
+    AstcBc3HostCaps none;
+    const std::string all = astcBc3MissingHostSupport(AstcBc3Mode::All, none);
+    for (const char* what : {"Vulkan 1.1", "subgroup properties", "textureCompressionBC",
+                             "BC3_SRGB", "BC3_UNORM", "R32G32B32A32_UINT"}) {
+        EXPECT_NE(all.find(what), std::string::npos) << what;
+    }
+    EXPECT_NE(all.find("; "), std::string::npos);
+}
+
 TEST(AstcBc3Policy, ImageDescFromCreateInfo) {
     const VkFormat viewFormats[] = {VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_FORMAT_ASTC_4x4_UNORM_BLOCK};
     VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2,

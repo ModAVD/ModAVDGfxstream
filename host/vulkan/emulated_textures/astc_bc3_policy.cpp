@@ -291,6 +291,59 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
     return false;
 }
 
+std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps) {
+    if (mode == AstcBc3Mode::Off) return "";
+    std::string missing;
+    auto add = [&missing](const std::string& what) {
+        if (!missing.empty()) missing += "; ";
+        missing += what;
+    };
+    if (caps.instanceApiVersion < VK_API_VERSION_1_1 || caps.deviceApiVersion < VK_API_VERSION_1_1) {
+        add("Vulkan 1.1 instance and device");
+    }
+    if (!caps.subgroupPropertiesKnown) {
+        add("subgroup properties (vkGetPhysicalDeviceProperties2)");
+    } else {
+        if (caps.subgroupSize < 16) {
+            add("subgroupSize >= 16 (have " + std::to_string(caps.subgroupSize) + ")");
+        }
+        if (!(caps.subgroupStages & VK_SHADER_STAGE_COMPUTE_BIT)) add("subgroups in compute");
+        const struct {
+            VkSubgroupFeatureFlags bit;
+            const char* name;
+        } ops[] = {{VK_SUBGROUP_FEATURE_BASIC_BIT, "basic"},
+                   {VK_SUBGROUP_FEATURE_SHUFFLE_BIT, "shuffle"},
+                   {VK_SUBGROUP_FEATURE_CLUSTERED_BIT, "clustered"}};
+        for (const auto& op : ops) {
+            if (!(caps.subgroupOperations & op.bit)) {
+                add(std::string("subgroup ") + op.name + " operations");
+            }
+        }
+    }
+    if (caps.minSubgroupSize != 0 && caps.minSubgroupSize < 16) {
+        add("compute subgroups of at least 16 lanes (minSubgroupSize " +
+            std::to_string(caps.minSubgroupSize) + ")");
+    }
+    if (!caps.textureCompressionBC) add("textureCompressionBC");
+    constexpr VkFormatFeatureFlags kBc3Features =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((caps.bc3SrgbFeatures & kBc3Features) != kBc3Features) {
+        add("BC3_SRGB sampled, filtered and copied");
+    }
+    if (!caps.bc3SrgbImage) add("BC3_SRGB storage + block texel view images");
+    if (mode == AstcBc3Mode::All) {
+        if ((caps.bc3UnormFeatures & kBc3Features) != kBc3Features) {
+            add("BC3_UNORM sampled, filtered and copied");
+        }
+        if (!caps.bc3UnormImage) add("BC3_UNORM storage + block texel view images");
+    }
+    if (!(caps.rgba32uiFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        add("R32G32B32A32_UINT storage images");
+    }
+    return missing;
+}
+
 bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude) {
     *exclude = value == "1";
     return value.empty() || value == "0" || value == "1";

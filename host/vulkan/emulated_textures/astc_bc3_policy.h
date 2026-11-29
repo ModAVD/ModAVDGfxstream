@@ -139,6 +139,41 @@ inline uint32_t astcBc3SourceTexel(uint32_t pos, uint32_t size) {
     return pos < size ? pos : size - 1;
 }
 
+// What the host GPU offers that the BC3 path needs, gathered once at startup
+// (VkEmulation::initFeatures) before ANDROID_EMU_VK_ASTC_BC3=1 / =2 takes effect.
+struct AstcBc3HostCaps {
+    uint32_t instanceApiVersion = 0;  // the instance the emulation created
+    uint32_t deviceApiVersion = 0;    // VkPhysicalDeviceProperties::apiVersion
+    // VkPhysicalDeviceSubgroupProperties (needs vkGetPhysicalDeviceProperties2 and Vulkan 1.1)
+    bool subgroupPropertiesKnown = false;
+    uint32_t subgroupSize = 0;
+    VkShaderStageFlags subgroupStages = 0;
+    VkSubgroupFeatureFlags subgroupOperations = 0;
+    // VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize, 0 if not known (no
+    // VK_EXT_subgroup_size_control and not Vulkan 1.3).
+    uint32_t minSubgroupSize = 0;
+    bool textureCompressionBC = false;  // VkPhysicalDeviceFeatures, as reported
+    // optimalTilingFeatures of BC3_UNORM / BC3_SRGB and of R32G32B32A32_UINT (the write view)
+    VkFormatFeatureFlags bc3UnormFeatures = 0;
+    VkFormatFeatureFlags bc3SrgbFeatures = 0;
+    VkFormatFeatureFlags rgba32uiFeatures = 0;
+    // vkGetPhysicalDeviceImageFormatProperties() succeeds for the output image as
+    // CompressedImageInfo creates it: 2D, optimal, SAMPLED | TRANSFER_SRC | TRANSFER_DST |
+    // STORAGE, MUTABLE_FORMAT | EXTENDED_USAGE | BLOCK_TEXEL_VIEW_COMPATIBLE.
+    bool bc3UnormImage = false;
+    bool bc3SrgbImage = false;
+};
+
+// Empty if the BC3 path can run on this host in `mode`, otherwise what is missing ("; "
+// separated, for the log line). What astc_to_bc3.comp needs: SPIR-V 1.3 (Vulkan 1.1), the
+// GroupNonUniform, GroupNonUniformShuffle and GroupNonUniformClustered capabilities in compute
+// shaders, and subgroups of at least 16 lanes, always (clusters of 16 lanes are one 4x4 block;
+// a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too).
+// What the output image needs: BC3 sampled with linear filtering and copied, BC3 images that
+// can be created STORAGE + EXTENDED_USAGE + BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT
+// storage images. =2 only uses BC3_SRGB, =1 both BC3 formats; Off needs nothing.
+std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps);
+
 // Parses ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES: empty and "0" give false, "1" true. Returns false
 // (and sets false) for a value it does not know.
 bool parseAstcBc3ExcludeEdges(const std::string& value, bool* exclude);
