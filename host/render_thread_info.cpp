@@ -34,9 +34,16 @@ static thread_local RenderThreadInfo* s_threadInfoPtr;
 struct RenderThreadRegistry {
     Lock lock;
     std::unordered_set<RenderThreadInfo*> threadInfos;
+    std::function<void()> processDetachedCallback;
 };
 
 static RenderThreadRegistry sRegistry;
+
+static void notifyProcessDetachedLocked() {
+    if (sRegistry.processDetachedCallback) {
+        sRegistry.processDetachedCallback();
+    }
+}
 
 RenderThreadInfo::RenderThreadInfo() {
     s_threadInfoPtr = this;
@@ -48,6 +55,12 @@ RenderThreadInfo::~RenderThreadInfo() {
     s_threadInfoPtr = nullptr;
     AutoLock lock(sRegistry.lock);
     sRegistry.threadInfos.erase(this);
+    notifyProcessDetachedLocked();
+}
+
+void RenderThreadInfo::setProcessDetachedCallback(std::function<void()> callback) {
+    AutoLock lock(sRegistry.lock);
+    sRegistry.processDetachedCallback = std::move(callback);
 }
 
 RenderThreadInfo* RenderThreadInfo::get() {
@@ -80,6 +93,7 @@ void RenderThreadInfo::setPuid(uint64_t puid) {
     if (m_vkInfo) {
         m_vkInfo->ctx_id = puid;
     }
+    notifyProcessDetachedLocked();
 }
 
 void RenderThreadInfo::setProcessResources(
@@ -89,6 +103,7 @@ void RenderThreadInfo::setProcessResources(
     if (m_vkInfo) {
         m_vkInfo->m_processResources = m_processResources;
     }
+    notifyProcessDetachedLocked();
 }
 
 void RenderThreadInfo::onSave(Stream* stream) {

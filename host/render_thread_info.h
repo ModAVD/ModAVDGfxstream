@@ -50,6 +50,11 @@ struct RenderThreadInfo {
     // Loop over all active render thread infos
     static void forAllRenderThreadInfos(std::function<void(RenderThreadInfo*)>);
 
+    // Sets the function to call when an instance is destroyed or stops belonging to a guest
+    // process, or null. It runs under the lock of the registry, so it must not use this class.
+    // Once this returns, the previous function is not running and will not be called again.
+    static void setProcessDetachedCallback(std::function<void()> callback);
+
 #if GFXSTREAM_ENABLE_HOST_GLES
     void initGl(gl::EmulationGl* emulationGl);
 #endif
