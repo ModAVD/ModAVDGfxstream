@@ -15,7 +15,9 @@
 */
 #include "render_thread.h"
 
+#include <algorithm>
 #include <assert.h>
+#include <chrono>
 #include <cstring>
 #include <string.h>
 #ifndef _WIN32
@@ -336,6 +338,52 @@ void RenderThread::waitForFinished() {
     }
 }
 
+bool RenderThread::waitForFinishedGracefully(std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    AutoLock lock(mLock);
+    while (!mFinished.load(std::memory_order_acquire)) {
+        // The guest kernel detaches the ring blobs of a killed process before it destroys
+        // the context, so the process often dies only after this wait has started.
+        if (isGuestProcessDeadLocked()) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const auto remainingUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        // Bound each timedWait slice so a wall-clock jump cannot stall the wait and the
+        // death of the guest process is noticed soon, and keep the slice >= 1 ms so
+        // Windows millisecond rounding does not spin.
+        const uint64_t waitSliceUs = static_cast<uint64_t>(
+            std::min<int64_t>(std::max<int64_t>(remainingUs, 1000), 10000));
+        mFinishedSignal.timedWait(&mLock, gfxstream::base::getUnixTimeUs() + waitSliceUs);
+    }
+    return true;
+}
+
+bool RenderThread::isGuestProcessDead() {
+    AutoLock lock(mLock);
+    return isGuestProcessDeadLocked();
+}
+
+bool RenderThread::isGuestProcessDeadLocked() const {
+    if (!mContextProcessResources) {
+        return false;
+    }
+    const auto& resources = *mContextProcessResources;
+    return !resources || resources->isGuestProcessDead();
+}
+
+std::shared_ptr<const ProcessResources> RenderThread::lookUpContextProcessResources() {
+    std::shared_ptr<const ProcessResources> resources =
+        FrameBuffer::getFB()->getProcessResources(mContextId);
+    AutoLock lock(mLock);
+    mContextProcessResources = resources;
+    return resources;
+}
+
 void RenderThread::sendExitSignal() {
     AutoLock lock(mLock);
     if (!mFinished.load(std::memory_order_relaxed)) {
@@ -357,7 +405,7 @@ void RenderThread::setFinished() {
     // save to snapshot while it was not even going to.
     {
         AutoLock lock(mLock);
-        mFinished.store(true, std::memory_order_relaxed);
+        mFinished.store(true, std::memory_order_release);
         if (mState != SnapshotState::Empty || mInSnapshotWait) {
             mSnapshotSignal.broadcastAndUnlock(&lock);
         }
@@ -432,7 +480,7 @@ intptr_t RenderThread::main() {
     std::shared_ptr<const ProcessResources> processResources;
     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
         tInfo->setPuid(mContextId);
-        processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
+        processResources = lookUpContextProcessResources();
         tInfo->setProcessResources(processResources);
     }
 
@@ -560,12 +608,11 @@ intptr_t RenderThread::main() {
             if (!processResources) {
                 // With virtio-gpu, process resources are keyed by the context id. m_puid may
                 // have been overwritten by rcSetPuid() with an unrelated GLProcessPipe id.
-                const uint64_t processResourcesId =
-                    (mContextId && mContextId != INVALID_CONTEXT_ID) ? mContextId
-                                                                    : tInfo->m_puid;
-                if (processResourcesId && processResourcesId != INVALID_CONTEXT_ID) {
-                    processResources =
-                        FrameBuffer::getFB()->getProcessResources(processResourcesId);
+                if (mContextId && mContextId != INVALID_CONTEXT_ID) {
+                    processResources = lookUpContextProcessResources();
+                    tInfo->setProcessResources(processResources);
+                } else if (tInfo->m_puid && tInfo->m_puid != INVALID_CONTEXT_ID) {
+                    processResources = FrameBuffer::getFB()->getProcessResources(tInfo->m_puid);
                     tInfo->setProcessResources(processResources);
                 }
             }

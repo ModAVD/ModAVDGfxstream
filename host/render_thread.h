@@ -17,6 +17,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -31,6 +32,7 @@
 namespace gfxstream {
 namespace host {
 
+class ProcessResources;
 class RenderChannelImpl;
 
 // A class used to model a thread of the RenderServer. Each one of them
@@ -55,6 +57,14 @@ class RenderThread : public gfxstream::base::Thread {
     // Asks the thread to stop (the decoders and the RingStream reader) and blocks until it
     // has finished. The thread cannot be used again afterwards.
     void waitForFinished();
+    // Waits up to |timeout| for the thread to finish without forcing decoders
+    // to stop, allowing already-received commands to drain. Returns true if the
+    // thread finished before |timeout| elapsed. Gives up early if the guest process
+    // is dead: nothing is left to drain for, and a thread that waits for the rest of
+    // a transfer would never finish by itself.
+    bool waitForFinishedGracefully(std::chrono::milliseconds timeout);
+    // Returns true if the guest process that this thread serves is known to be gone.
+    bool isGuestProcessDead();
 
     void pausePreSnapshot();
     void resume();
@@ -81,6 +91,10 @@ class RenderThread : public gfxstream::base::Thread {
     virtual intptr_t main();
     void setFinished();
     void waitForExitSignal();
+    bool isGuestProcessDeadLocked() const;
+    // Looks up the resources of the virtio-gpu context |mContextId| and keeps a reference
+    // for isGuestProcessDead().
+    std::shared_ptr<const ProcessResources> lookUpContextProcessResources();
 
     // Snapshot support.
     enum class SnapshotState {
@@ -132,6 +146,10 @@ class RenderThread : public gfxstream::base::Thread {
     uint32_t mContextId = 0;
     uint32_t mCapsetId = 0;
     std::optional<std::string> mContextName;
+    // What the last lookUpContextProcessResources() returned; unset before the first one.
+    // Null if the context was already destroyed. Guarded by mLock. This is a reference and
+    // not a lookup by context id, because the guest reuses the ids.
+    std::optional<std::shared_ptr<const ProcessResources>> mContextProcessResources;
     // If we need to reload process resources.
     // This happens in snapshot testing where we don't snapshot render threads.
     std::atomic<bool> mNeedReloadProcessResources{false};
