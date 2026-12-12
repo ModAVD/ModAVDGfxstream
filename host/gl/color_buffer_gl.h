@@ -188,6 +188,9 @@ class ColorBufferGl {
     // readback() but async (to the specified |buffer|)
     bool readbackAsync(GLuint buffer, bool readbackBgra = false);
 
+    // Check the image pair with the helper context current, before saving EGL images.
+    bool prepareForSnapshot();
+    void releaseUnusedBlitImage();
     bool onSave(gfxstream::Stream* stream);
     static std::unique_ptr<ColorBufferGl> onLoad(gfxstream::Stream* stream, EGLDisplay p_display,
                                                  ContextHelper* helper, TextureDraw* textureDraw,
@@ -224,6 +227,7 @@ class ColorBufferGl {
     ColorBufferGl(EGLDisplay display, HandleType hndl, GLuint width, GLuint height,
                   ContextHelper* helper, TextureDraw* textureDraw, PixelReadFormats& pixelReadFormats);
 
+    bool createBlitImage();
     bool isReadbackToFormatSupported(GfxstreamFormat outputFormat);
 
     const GLuint m_width = 0;

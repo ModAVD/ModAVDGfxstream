@@ -395,34 +395,16 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
         cb->m_BRSwizzle = true;
     }
 
-    //
-    // create another texture for that colorbuffer for blit
-    //
-    s_gles2.glGenTextures(1, &cb->m_blitTex);
-    s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_blitTex);
-    s_gles2.glTexImage2D(GL_TEXTURE_2D,
-                         /*level=*/0,
-                         /*internalFormat=*/formatOpenglParams.internalFormat,
-                         p_width,
-                         p_height,
-                         /*border=*/0,
-                         formatOpenglParams.pixelDataComponents,
-                         formatOpenglParams.pixelDataType,
-                         /*pixel data=*/nullptr);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    // Swizzle B/R channel for BGR10_A2 images.
-    if (format == GfxstreamFormat::B10G10R10A2_UNORM) {
-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-        cb->m_BRSwizzle = true;
-    }
+    cb->m_eglImage =
+        s_egl.eglCreateImageKHR(p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+                                (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), NULL);
 
-    cb->m_blitEGLImage = s_egl.eglCreateImageKHR(
-            p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
-            (EGLClientBuffer)SafePointerFromUInt(cb->m_blitTex), NULL);
+    // Fast blits write directly into m_eglImage. A buffer with no EGL
+    // backing keeps the legacy pair of zero image handles.
+    if (!fastBlitSupported && cb->m_eglImage && !cb->createBlitImage()) {
+        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
+        return nullptr;
+    }
 
     cb->m_resizer = new TextureResize(p_width, p_height);
 
@@ -436,10 +418,6 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
 #define GL_UNSIGNED_INT_8_8_8_8_REV       0x8367
         cb->m_asyncReadbackType = GL_UNSIGNED_INT_8_8_8_8_REV;
     }
-
-    cb->m_eglImage =
-        s_egl.eglCreateImageKHR(p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
-                                (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), NULL);
 
     s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
 
@@ -773,6 +751,70 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
     return true;
 }
 
+bool ColorBufferGl::createBlitImage() {
+    const auto params = GetFormatOpenglParameters(m_format);
+    if (!params) return false;
+
+    s_gles2.glGenTextures(1, &m_blitTex);
+    if (!m_blitTex) return false;
+
+    GLint prevUnpackBuffer = 0;
+    if (m_fastBlitSupported) {
+        // Snapshot preparation runs on a shared GLES 3 helper. A bound PBO
+        // would turn nullptr into offset zero instead of an empty allocation.
+        s_gles2.glGetError();  // Clear stale helper errors before allocating.
+        s_gles2.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuffer);
+        if (prevUnpackBuffer) s_gles2.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    GLint prevTexture;
+    s_gles2.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
+    s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
+    s_gles2.glTexImage2D(GL_TEXTURE_2D, 0, params->internalFormat, m_width, m_height, 0,
+                         params->pixelDataComponents, params->pixelDataType, nullptr);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (m_format == GfxstreamFormat::B10G10R10A2_UNORM) {
+        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+    }
+    s_gles2.glBindTexture(GL_TEXTURE_2D, prevTexture);
+    if (prevUnpackBuffer) s_gles2.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, prevUnpackBuffer);
+
+    // The translator may know the requested dimensions even if the driver
+    // ran out of storage. Do not snapshot such an image.
+    if (!m_fastBlitSupported || s_gles2.glGetError() == GL_NO_ERROR) {
+        m_blitEGLImage = s_egl.eglCreateImageKHR(
+                m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+                (EGLClientBuffer)SafePointerFromUInt(m_blitTex), NULL);
+    }
+    if (!m_blitEGLImage) {
+        s_gles2.glDeleteTextures(1, &m_blitTex);
+        m_blitTex = 0;
+        return false;
+    }
+    return true;
+}
+
+bool ColorBufferGl::prepareForSnapshot() {
+    if (!m_eglImage) return !m_blitEGLImage;
+    if (m_blitEGLImage) return m_blitEGLImage != m_eglImage;
+    return m_fastBlitSupported && createBlitImage();
+}
+
+void ColorBufferGl::releaseUnusedBlitImage() {
+    if (!m_fastBlitSupported) return;
+    if (m_blitEGLImage) {
+        s_egl.eglDestroyImageKHR(m_display, m_blitEGLImage);
+        m_blitEGLImage = nullptr;
+    }
+    if (m_blitTex) {
+        s_gles2.glDeleteTextures(1, &m_blitTex);
+        m_blitTex = 0;
+    }
+}
+
 void ColorBufferGl::reformat(GfxstreamFormat format) {
     auto formatOpenglParamsOpt = GetFormatOpenglParameters(format);
     if (!formatOpenglParamsOpt) {
@@ -788,28 +830,34 @@ void ColorBufferGl::reformat(GfxstreamFormat format) {
                          0, formatOpenglParams.pixelDataComponents,
                          formatOpenglParams.pixelDataType, nullptr);
 
-    s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
-    s_gles2.glTexImage2D(GL_TEXTURE_2D, 0,
-                         formatOpenglParams.internalFormat, m_width, m_height,
-                         0, formatOpenglParams.pixelDataComponents,
-                         formatOpenglParams.pixelDataType, nullptr);
+    if (m_blitTex) {
+        s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
+        s_gles2.glTexImage2D(GL_TEXTURE_2D, 0,
+                             formatOpenglParams.internalFormat, m_width, m_height,
+                             0, formatOpenglParams.pixelDataComponents,
+                             formatOpenglParams.pixelDataType, nullptr);
+    }
 
     // EGL images need to be recreated because the EGL_KHR_image_base spec
     // states that respecifying an image (i.e. glTexImage2D) will generally
     // result in orphaning of the EGL image.
-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+    if (m_eglImage) s_egl.eglDestroyImageKHR(m_display, m_eglImage);
     m_eglImage = s_egl.eglCreateImageKHR(
             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
             (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
 
-    s_egl.eglDestroyImageKHR(m_display, m_blitEGLImage);
-    m_blitEGLImage = s_egl.eglCreateImageKHR(
-            m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
-            (EGLClientBuffer)SafePointerFromUInt(m_blitTex), NULL);
-
-    s_gles2.glBindTexture(GL_TEXTURE_2D, 0);
+    if (m_blitTex) {
+        if (m_blitEGLImage) s_egl.eglDestroyImageKHR(m_display, m_blitEGLImage);
+        m_blitEGLImage = s_egl.eglCreateImageKHR(
+                m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+                (EGLClientBuffer)SafePointerFromUInt(m_blitTex), NULL);
+    }
 
     m_format = format;
+    // The original format may have had no EGL backing.
+    if (!m_fastBlitSupported && m_eglImage && !m_blitTex) createBlitImage();
+    s_gles2.glBindTexture(GL_TEXTURE_2D, 0);
+
     m_numBytes = formatOpenglParams.bpp * m_width * m_height;
 }
 
@@ -911,6 +959,8 @@ bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
 }
 
 bool ColorBufferGl::blitFromCurrentReadBuffer() {
+    if (!m_eglImage || (!m_fastBlitSupported && !m_blitEGLImage)) return false;
+
     RenderThreadInfoGl* const tInfo = RenderThreadInfoGl::get();
     if (!tInfo) {
         GFXSTREAM_FATAL("Render thread GL not available.");
@@ -1204,8 +1254,6 @@ bool ColorBufferGl::onSave(gfxstream::Stream* stream) {
     stream->putBe32(static_cast<uint32_t>(m_width));
     stream->putBe32(static_cast<uint32_t>(m_height));
     stream->putBe32(static_cast<uint32_t>(m_format));
-    // for debug
-    assert(m_eglImage && m_blitEGLImage);
     stream->putBe32(reinterpret_cast<uintptr_t>(m_eglImage));
     stream->putBe32(reinterpret_cast<uintptr_t>(m_blitEGLImage));
     stream->putBe32(m_needFormatCheck);
@@ -1240,8 +1288,11 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
     std::unique_ptr<ColorBufferGl> cb(
         new ColorBufferGl(p_display, hndl, width, height, helper, textureDraw, pixelReadFormats));
     cb->m_eglImage = eglImage;
+    if (!blitEGLImage || blitEGLImage == eglImage) {
+        GFXSTREAM_ERROR("Invalid blit image for color buffer %u in snapshot.", hndl);
+        return nullptr;
+    }
     cb->m_blitEGLImage = blitEGLImage;
-    assert(eglImage && blitEGLImage);
     cb->m_format = format;
     cb->m_fastBlitSupported = fastBlitSupported;
     cb->m_needFormatCheck = needFormatCheck;
@@ -1260,14 +1311,23 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
 }
 
 void ColorBufferGl::restore() {
+    if (m_tex) return;  // onLoad may have called create() for an image-less snapshot.
     RecursiveScopedContextBind context(m_helper);
+    if (!context.isOk()) {
+        GFXSTREAM_ERROR("Failed to bind context for restoring color buffer %u.", mHndl);
+        return;
+    }
     s_gles2.glGenTextures(1, &m_tex);
     s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
     s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_eglImage);
 
-    s_gles2.glGenTextures(1, &m_blitTex);
-    s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
-    s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_blitEGLImage);
+    if (m_fastBlitSupported) {
+        releaseUnusedBlitImage();
+    } else {
+        s_gles2.glGenTextures(1, &m_blitTex);
+        s_gles2.glBindTexture(GL_TEXTURE_2D, m_blitTex);
+        s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, m_blitEGLImage);
+    }
 
     m_resizer = new TextureResize(m_width, m_height);
     if (IsYuvFormat(m_format)) {

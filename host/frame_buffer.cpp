@@ -29,6 +29,7 @@
 #include <string_view>
 
 #if GFXSTREAM_ENABLE_HOST_GLES
+#include "host/gl/color_buffer_gl.h"
 #include "host/gl/gles_version_detector.h"
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
@@ -3327,11 +3328,39 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
 
     std::unique_ptr<RecursiveScopedContextBind> bind;
 #if GFXSTREAM_ENABLE_HOST_GLES
+    // Keep the temporary images alive through serialization and release them
+    // on every exit while the helper context is still current.
+    struct SnapshotBlitImages {
+        std::vector<ColorBufferPtr> buffers;
+        ~SnapshotBlitImages() {
+            for (const auto& cb : buffers) cb->getColorBufferGl()->releaseUnusedBlitImage();
+        }
+    } snapshotBlits;
     if (m_emulationGl) {
         // Some snapshot commands try using GL.
         bind = std::make_unique<RecursiveScopedContextBind>(getPbufferSurfaceContextHelper());
         if (!bind->isOk()) {
             GFXSTREAM_ERROR("Failed to make context current for saving snapshot.");
+            return false;
+        }
+
+        // Older readers and slow-blit hosts need two independent full-size images.
+        {
+            AutoLock colorBufferMapLock(m_colorBufferMapLock);
+            if (m_colorbuffers.size() > kNumMaxColorBuffers) {
+                GFXSTREAM_ERROR("Too many color buffers for snapshot: %zu", m_colorbuffers.size());
+                return false;
+            }
+            snapshotBlits.buffers.reserve(m_colorbuffers.size());
+            for (const auto& [handle, ref] : m_colorbuffers) {
+                auto* cb = ref.cb->getColorBufferGl();
+                if (!cb) continue;
+                if (cb->isFastBlitSupported()) snapshotBlits.buffers.push_back(ref.cb);
+                if (!cb->prepareForSnapshot()) {
+                    GFXSTREAM_ERROR("Failed to prepare blit image for color buffer %u.", handle);
+                    return false;
+                }
+            }
         }
 
         // eglPreSaveContext labels all guest context textures to be saved
@@ -3511,6 +3540,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             bind = std::make_unique<RecursiveScopedContextBind>(getPbufferSurfaceContextHelper());
             if (!bind->isOk()) {
                 GFXSTREAM_ERROR("Failed to make context current for loading snapshot.");
+                return false;
             }
         }
 #endif
@@ -3649,6 +3679,15 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
     auto now = gfxstream::base::getUnixTimeUs();
     {
         GFXSTREAM_DEBUG("snapshot load: load color buffers");
+#if GFXSTREAM_ENABLE_HOST_GLES
+        // Vulkan external-memory import can touch the GL backing during onLoad,
+        // before the usual batch restore. Fail before marking any buffer restored.
+        std::optional<RecursiveScopedContextBind> bind;
+        if (m_emulationGl && !bind.emplace(getPbufferSurfaceContextHelper()).isOk()) {
+            GFXSTREAM_ERROR("Failed to make context current for loading color buffers.");
+            return false;
+        }
+#endif
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
         m_guestManagedColorBufferLifetime = stream->getByte();
         bool colorBuffersLoaded = tryLoadCollection(
@@ -3748,6 +3787,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             bind = std::make_unique<RecursiveScopedContextBind>(getPbufferSurfaceContextHelper());
             if (!bind->isOk()) {
                 GFXSTREAM_ERROR("Failed to make context current for loading snapshot.");
+                return false;
             }
         }
 #endif
