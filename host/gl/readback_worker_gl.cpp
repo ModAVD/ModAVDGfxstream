@@ -19,6 +19,13 @@
 
 #include <chrono>
 
+#ifdef _WIN32
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#endif
+
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
@@ -31,6 +38,52 @@
 namespace gfxstream {
 namespace host {
 namespace gl {
+namespace {
+
+#ifdef _WIN32
+// Both threads take disjoint ranges. The readback thread can finish the
+// entire copy itself if the pool is busy. Only that thread calls GL.
+struct FrameCopy {
+    uint8_t* dst;
+    const uint8_t* src;
+    size_t bytes;
+    std::atomic<size_t> next{0};
+
+    void copy() {
+        constexpr size_t chunk = 256 * 1024;
+        for (;;) {
+            const size_t start = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= bytes) return;
+            memcpy(dst + start, src + start, (std::min)(chunk, bytes - start));
+        }
+    }
+
+    static void CALLBACK assist(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+        static_cast<FrameCopy*>(context)->copy();
+    }
+};
+#endif
+
+void copyPixels(void* dst, const void* src, size_t bytes) {
+#ifdef _WIN32
+    // Keep small frames and low core counts on the single memcpy path.
+    if (bytes >= 1920 * 1080 * 4 && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 4) {
+        FrameCopy frame{static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes};
+        if (auto work = CreateThreadpoolWork(FrameCopy::assist, &frame, nullptr)) {
+            SubmitThreadpoolWork(work);
+            frame.copy();
+            // Cancel a queued callback or join a running one before unmapping
+            // the PBO and allowing the caller to publish an even sequence.
+            WaitForThreadpoolWorkCallbacks(work, TRUE);
+            CloseThreadpoolWork(work);
+            return;
+        }
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+}  // namespace
 
 ReadbackWorkerGl::TrackedDisplay::TrackedDisplay(uint32_t displayId, uint32_t w, uint32_t h)
     : mBufferSize(4 * w * h /* RGBA8 (4 bpp) */),
@@ -268,14 +321,14 @@ void ReadbackWorkerGl::getPixels(uint32_t displayId, void* buf, uint32_t bytes) 
 
     auto buffer = display.mBuffers[display.mMapCopyIndex];
     // Timed in two parts for the readback statistics: the map waits for the
-    // GPU to finish the glReadPixels into this buffer; the memcpy and unmap
+    // GPU to finish the glReadPixels into this buffer; the copy and unmap
     // touch the destination (the screenshot shared memory) page by page.
     const auto mapStart = std::chrono::steady_clock::now();
     s_gles2.glBindBuffer(GL_COPY_READ_BUFFER, buffer);
     void* pixels = s_gles2.glMapBufferRange(GL_COPY_READ_BUFFER, 0, bytes, GL_MAP_READ_BIT);
     const auto copyStart = std::chrono::steady_clock::now();
     if (pixels) {
-        memcpy(buf, pixels, bytes);
+        copyPixels(buf, pixels, bytes);
     }
     s_gles2.glUnmapBuffer(GL_COPY_READ_BUFFER);
     const auto copyEnd = std::chrono::steady_clock::now();
