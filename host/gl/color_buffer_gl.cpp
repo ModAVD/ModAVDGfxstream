@@ -1381,6 +1381,46 @@ static bool clearImportedRgba8(GLuint texture) {
     return s_gles2.glGetError() == GL_NO_ERROR && cleared;
 }
 
+// A driver can accept the shared texture but reject it as a draw target.
+// Upload zeros in bounded batches. The original uninitialized GL texture
+// cannot be relied on to contain transparent black.
+static bool uploadZeroRgba8(GLuint texture, GLuint width, GLuint height) {
+    static constexpr uint8_t zeros[256 * 1024] = {};
+    if (!width || !height || width > sizeof(zeros) / 4) return false;
+    const GLuint rowsPerBatch = sizeof(zeros) / 4 / width;
+
+    // Avoid treating our pointer as a PBO offset or reading past zeros
+    // because of pixel store settings left on the shared helper context.
+    GLint pbo = 0, alignment = 0, rowLength = 0, skipPixels = 0, skipRows = 0;
+    s_gles2.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    s_gles2.glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    s_gles2.glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+    s_gles2.glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+    s_gles2.glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+    if (s_gles2.glGetError() != GL_NO_ERROR) return false;
+
+    s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
+    if (pbo) s_gles2.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    s_gles2.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    s_gles2.glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    s_gles2.glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    bool ok = s_gles2.glGetError() == GL_NO_ERROR;
+    for (GLuint y = 0; ok && y < height;) {
+        const GLuint rows = height - y < rowsPerBatch ? height - y : rowsPerBatch;
+        s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, width, rows, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, zeros);
+        ok = s_gles2.glGetError() == GL_NO_ERROR;
+        y += rows;
+    }
+    s_gles2.glPixelStorei(GL_UNPACK_SKIP_ROWS, skipRows);
+    s_gles2.glPixelStorei(GL_UNPACK_SKIP_PIXELS, skipPixels);
+    s_gles2.glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+    s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    if (pbo) s_gles2.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    return s_gles2.glGetError() == GL_NO_ERROR && ok;
+}
+
 bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
                                  bool dedicated, bool linearTiling, bool preserveContent) {
     RecursiveScopedContextBind context(m_helper);
@@ -1472,8 +1512,14 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
     EGLImageKHR image = s_egl.eglCreateImageKHR(
             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
             (EGLClientBuffer)SafePointerFromUInt(texture), NULL);
-    if (s_gles2.glGetError() != GL_NO_ERROR || !image ||
-        (clearOnImport && !clearImportedRgba8(texture))) {
+    bool failed = s_gles2.glGetError() != GL_NO_ERROR || !image;
+    if (!failed && clearOnImport && !clearImportedRgba8(texture) &&
+        !uploadZeroRgba8(texture, m_width, m_height)) {
+        // Earlier batches may still be writing the Vulkan backing.
+        s_gles2.glFinish();
+        failed = true;
+    }
+    if (failed) {
         if (image) s_egl.eglDestroyImageKHR(m_display, image);
         s_gles2.glDeleteTextures(1, &texture);
         s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);

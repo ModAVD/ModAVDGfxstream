@@ -192,8 +192,10 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
             } else {
                 GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
-                // A shared snapshot omits the Vulkan payload. Don't consume
-                // the following object as image data if the import failed.
+                // Vulkan snapshots omit the image payload for shared buffers.
+                // The reader infers its presence by trying to share again.
+                // Failing closed also on creation avoids writing an unshared
+                // payload that a later successful import would skip.
                 if (stream || vkSnapshotEnabled) return nullptr;
             }
         }
