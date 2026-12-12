@@ -314,6 +314,9 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult bufCreateRes = vk->vkCreateBuffer(device, &bufCi, nullptr, &mBuffer);
     if (bufCreateRes != VK_SUCCESS) {
+        // Failed Vulkan calls need not leave output arguments untouched. Only
+        // pass successfully created resources to destroy() on the retry path.
+        mBuffer = VK_NULL_HANDLE;
         GFXSTREAM_ERROR("Failed to create staging buffer. Error: %s [%d].",
                         string_VkResult(bufCreateRes), bufCreateRes);
         return false;
@@ -358,6 +361,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult allocRes = vk->vkAllocateMemory(device, &allocInfo, nullptr, &mMemory);
     if (allocRes != VK_SUCCESS) {
+        mMemory = VK_NULL_HANDLE;
         GFXSTREAM_ERROR("%s: failed in vkAllocateMemory: %s [%d]", __func__,
                         string_VkResult(allocRes), allocRes);
         return false;
@@ -365,6 +369,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult mapRes = vk->vkMapMemory(device, mMemory, 0, VK_WHOLE_SIZE, 0, &mMappedPtr);
     if (mapRes != VK_SUCCESS) {
+        mMappedPtr = nullptr;
         GFXSTREAM_ERROR("%s: failed in vkMapMemory: %s", __func__, string_VkResult(mapRes));
         return false;
     }
@@ -407,26 +412,38 @@ void VkEmulation::StagingBuffer::destroy(VulkanDispatch* vk, VkDevice device) {
 }
 
 bool VkEmulation::ensureStagingBufferSizeLocked(VkDeviceSize size) {
+    if (!size || size > kMaxStagingBufferSize) {
+        return false;
+    }
     if (size <= mStaging.mBufferSize && mStaging.mMappedPtr) {
         return true;
-    }
-    if (size > kMaxStagingBufferSize) {
-        return false;
     }
 
     // Every user of the staging buffer waits on mCommandBufferFence before releasing mMutex,
     // so the current buffer is idle and can be replaced.
     const VkDeviceSize oldSize = mStaging.mBufferSize;
-    const VkDeviceSize newSize = std::max(size, std::min(oldSize * 2, kMaxStagingBufferSize));
-    mStaging.destroy(mDvk, mDevice);
-    if (mStaging.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, newSize)) {
+    // Grow within the old initial budget for small transfers. Above it, use the
+    // same growth sequence as if we had allocated that budget at startup.
+    const bool withinBudget = size <= kInitialStagingBufferSize;
+    const VkDeviceSize base = withinBudget ? oldSize : std::max(oldSize, kInitialStagingBufferSize);
+    const VkDeviceSize limit = withinBudget ? kInitialStagingBufferSize : kMaxStagingBufferSize;
+    const VkDeviceSize newSize = std::max(size, std::min(base * 2, limit));
+    // Preserve the staging promised to existing unshared images if a new
+    // transfer fails. Avoid holding two large buffers for subsequent growth.
+    const bool keepOld = oldSize > 0 && oldSize <= kInitialStagingBufferSize;
+    if (!keepOld) mStaging.destroy(mDvk, mDevice);
+    StagingBuffer next;
+    const bool ready = next.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, newSize);
+    if (ready) std::swap(mStaging, next);
+    next.destroy(mDvk, mDevice);
+    if (ready) {
         GFXSTREAM_INFO("Grew Vulkan staging buffer from %" PRIu64 " to %" PRIu64 " bytes.", oldSize,
                        mStaging.mBufferSize);
         return true;
     }
 
     GFXSTREAM_ERROR("Failed to grow Vulkan staging buffer to %" PRIu64 " bytes.", newSize);
-    mStaging.destroy(mDvk, mDevice);
+    if (keepOld) return false;
     if (oldSize > 0 &&
         mStaging.create(mDvk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, oldSize)) {
         return false;
@@ -1684,11 +1701,12 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         emulation->mDeviceLostHelper.enableWithNvidiaDeviceDiagnosticCheckpoints();
     }
 
-    // Create a staging buffer for color buffer copy/update operations
-    if (!emulation->mStaging.create(dvk, emulation->mDevice,
-                                    &emulation->mDeviceInfo.memProps,
-                                    emulation->mDebugUtilsHelper,
-                                    kInitialStagingBufferSize)) {
+    // Snapshot save can encode a failed read as an all-zero image. Keep the
+    // original allocation check here for snapshot users, before any save.
+    // Vulkan-only displays also depend on staging for their first frame.
+    if ((emulation->mFeatures.VulkanSnapshots.enabled() ||
+         emulation->mFeatures.GuestVulkanOnly.enabled()) &&
+        !emulation->ensureStagingBufferSizeLocked(kInitialStagingBufferSize)) {
         GFXSTREAM_FATAL("Failed: Could not allocate staging buffer for Vulkan emulation");
     }
 
@@ -3484,8 +3502,6 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
         return std::nullopt;
     }
 
-    info->glExported = true;
-
     return VkColorBufferMemoryExport{
         .handleInfo = *dupHandle,
         .size = info->memory.size,
@@ -3589,11 +3605,9 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector
         return false;
     }
 
-    if (transferInfo.stagingBufferCopySize > mStaging.mAllocationSize) {
-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, transfer size %" PRIu64
-                        " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, transferInfo.stagingBufferCopySize,
-                        mStaging.mAllocationSize);
+    if (!ensureStagingBufferSizeLocked(transferInfo.stagingBufferCopySize)) {
+        GFXSTREAM_ERROR("Failed to prepare staging buffer for reading ColorBuffer:%d.",
+                        colorBufferHandle);
         return false;
     }
 
@@ -4016,12 +4030,6 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
         return false;
     }
 
-    if (!mStaging.mMappedPtr) {
-        GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, staging buffer not mapped.",
-                        colorBufferHandle);
-        return false;
-    }
-
     // Check if we need to stage to GPU
     const int outBpp = (pixelsFormat == GfxstreamFormat::R8G8B8_UNORM) ? 3 : 4;
     const uint64_t outPixelsSize = (uint64_t)outBpp * (uint64_t)pixelsWidth * (uint64_t)pixelsHeight;
@@ -4434,6 +4442,28 @@ bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_
     return updateColorBufferFromBytesLocked(colorBufferHandle, x, y, w, h, pixels, 0);
 }
 
+bool VkEmulation::finalizeColorBufferSharing(uint32_t colorBufferHandle, bool shared) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    if (!info) return false;
+
+    // Exporting a descriptor (including a virtio blob) does not imply GL
+    // imported it. ANB may skip its copy only after the actual GL import.
+    info->glExported = shared;
+    if (shared) return true;
+
+    // A GL/Vulkan transfer can run through a callback with no error return.
+    // Check the old guaranteed capacity before handing out an unshared image.
+    const auto& image = info->imageCreateInfoShallow;
+    TransferInfo transfer;
+    if (!getFormatTransferInfo(image.format, image.extent, &transfer) ||
+        !transfer.stagingBufferCopySize) {
+        return true;  // No supported transfer to prepare.
+    }
+    return ensureStagingBufferSizeLocked(
+        std::min<VkDeviceSize>(transfer.stagingBufferCopySize, kInitialStagingBufferSize));
+}
+
 bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
     std::lock_guard<std::mutex> lock(mMutex);
 
@@ -4456,10 +4486,9 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
     }
 
     VkDeviceSize dstBufferSize = transferInfo.stagingBufferCopySize;
-    if (dstBufferSize > mStaging.mAllocationSize) {
-        GFXSTREAM_ERROR("Failed to clear ColorBuffer:%d, transfer size %" PRIu64
-                        " too large for staging buffer size:%" PRIu64 ".",
-                        colorBufferHandle, dstBufferSize, mStaging.mAllocationSize);
+    if (!ensureStagingBufferSizeLocked(dstBufferSize)) {
+        GFXSTREAM_ERROR("Failed to prepare staging buffer for clearing ColorBuffer:%d.",
+                        colorBufferHandle);
         return false;
     }
     const std::vector<uint8_t> clearData(dstBufferSize, 0);

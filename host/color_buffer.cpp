@@ -187,12 +187,23 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
         if (memoryExport) {
             if (colorBuffer->mColorBufferGl->importMemory(
                     memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
-                    memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
+                    memoryExport->dedicatedAllocation, memoryExport->linearTiling,
+                    /*preserveContent=*/stream != nullptr || vkSnapshotEnabled)) {
                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
             } else {
                 GFXSTREAM_ERROR("Failed to import memory to ColorBufferGl:%d", handle);
+                // A shared snapshot omits the Vulkan payload. Don't consume
+                // the following object as image data if the import failed.
+                if (stream || vkSnapshotEnabled) return nullptr;
             }
         }
+    }
+
+    if (colorBuffer->mColorBufferGl && colorBuffer->mColorBufferVk &&
+        !emulationVk->finalizeColorBufferSharing(handle,
+                                                 colorBuffer->mGlAndVkAreSharingExternalMemory)) {
+        GFXSTREAM_ERROR("Failed to prepare unshared ColorBuffer:%u.", handle);
+        return nullptr;
     }
 #endif
 

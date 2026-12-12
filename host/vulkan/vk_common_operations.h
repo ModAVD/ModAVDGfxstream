@@ -413,6 +413,7 @@ class VkEmulation {
     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
                                     uint32_t h, const void* pixels);
     bool clearColorBuffer(uint32_t colorBufferHandle);
+    bool finalizeColorBufferSharing(uint32_t colorBufferHandle, bool shared);
 
     // Data buffer operations
     bool getBufferAllocationInfo(uint32_t bufferHandle, VkDeviceSize* outSize,
@@ -671,15 +672,13 @@ class VkEmulation {
 
     vk_util::YcbcrSamplerPool mYcbcrSamplerPool;
 
-    // The staging buffer starts small and grows on demand: host-visible memory is usually
-    // resident system memory, and most guests never transfer more than a frame at a time.
+    // Snapshots and Vulkan-only guests still preallocate this much staging at startup.
     static constexpr VkDeviceSize kInitialStagingBufferSize = 16ULL * 1048576ULL;
     // 128 mb staging buffer (really, just a few 4K frames or one 4k HDR frame)
     // ought to be big enough for anybody!
     static constexpr VkDeviceSize kMaxStagingBufferSize = 128ULL * 1048576ULL;
 
-    // Grows mStaging so that it holds at least `size` bytes (up to kMaxStagingBufferSize).
-    // Returns false if the size is too large or the buffer could not be recreated.
+    // Allocates or grows mStaging for a non-empty transfer up to kMaxStagingBufferSize.
     bool ensureStagingBufferSizeLocked(VkDeviceSize size) REQUIRES(mMutex);
 
     struct StagingBuffer {

@@ -196,6 +196,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
         // Update create flags to match the color buffer imported
         createImageCi.flags = importedColorBufferInfo.imageCreateInfoShallow.flags;
 
+        // Exporting memory can succeed even when GL cannot import it.
+        // The fallback then reads this external image into a CPU buffer.
+        if (!out->mUseVulkanNativeImage) {
+            createImageCi.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        }
+
         const auto& importedColorBufferMemoryInfo = importedColorBufferInfo.memory;
 
         // VkBindImageMemorySwapchainInfoKHR may be included from the guest but

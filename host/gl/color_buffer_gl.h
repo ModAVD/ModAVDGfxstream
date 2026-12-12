@@ -210,7 +210,7 @@ class ColorBufferGl {
     // Change to opaque fd or opaque win32 handle-backed VkDeviceMemory
     // via GL_EXT_memory_objects
     bool importMemory(gfxstream::base::ManagedDescriptor externalDescriptor, uint64_t size,
-                      bool dedicated, bool linearTiling);
+                      bool dedicated, bool linearTiling, bool preserveContent = true);
     // Change to EGL native pixmap
     bool importEglNativePixmap(void* pixmap, bool preserveContent);
 

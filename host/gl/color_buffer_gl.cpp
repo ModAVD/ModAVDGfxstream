@@ -1342,9 +1342,49 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
                              getViewportScaledTexture(), colorTransform);
 }
 
+// A new GL/Vulkan color buffer has no guest pixels to carry across. Clear the
+// imported image itself, before publishing it to either API. The helper context
+// is shared, so do not assume that clears currently cover every channel/pixel.
+static bool clearImportedRgba8(GLuint texture) {
+    GLint previous = 0;
+    GLboolean mask[4] = {};
+    s_gles2.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous);
+    s_gles2.glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    const bool scissor = s_gles2.glIsEnabled(GL_SCISSOR_TEST);
+    const bool discard = s_gles2.glIsEnabled(GL_RASTERIZER_DISCARD);
+    if (s_gles2.glGetError() != GL_NO_ERROR) return false;
+
+    GLuint fbo = 0;
+    s_gles2.glGenFramebuffers(1, &fbo);
+    if (!fbo) return false;
+    s_gles2.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    bool cleared = false;
+    if (s_gles2.glGetError() == GL_NO_ERROR) {
+        s_gles2.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                       GL_TEXTURE_2D, texture, 0);
+        if (s_gles2.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+            s_gles2.glGetError() == GL_NO_ERROR) {
+            if (scissor) s_gles2.glDisable(GL_SCISSOR_TEST);
+            if (discard) s_gles2.glDisable(GL_RASTERIZER_DISCARD);
+            const bool masked = !mask[0] || !mask[1] || !mask[2] || !mask[3];
+            if (masked) s_gles2.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            const GLfloat zero[4] = {};
+            s_gles2.glClearBufferfv(GL_COLOR, 0, zero);
+            if (masked) s_gles2.glColorMask(mask[0], mask[1], mask[2], mask[3]);
+            if (discard) s_gles2.glEnable(GL_RASTERIZER_DISCARD);
+            if (scissor) s_gles2.glEnable(GL_SCISSOR_TEST);
+            cleared = true;
+        }
+    }
+    s_gles2.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous);
+    s_gles2.glDeleteFramebuffers(1, &fbo);
+    return s_gles2.glGetError() == GL_NO_ERROR && cleared;
+}
+
 bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
-                                 bool dedicated, bool linearTiling) {
+                                 bool dedicated, bool linearTiling, bool preserveContent) {
     RecursiveScopedContextBind context(m_helper);
+    if (!context.isOk()) return false;
     s_gles2.glCreateMemoryObjectsEXT(1, &m_memoryObject);
     if (dedicated) {
         static const GLint DEDICATED_FLAG = GL_TRUE;
@@ -1352,6 +1392,8 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
                                              GL_DEDICATED_MEMORY_OBJECT_EXT,
                                              &DEDICATED_FLAG);
     }
+    // Do not transfer ownership of an fd with a pending setup error.
+    if (s_gles2.glGetError() != GL_NO_ERROR) return false;
     std::optional<ManagedDescriptor::DescriptorType> maybeRawDescriptor = externalDescriptor.get();
     if (!maybeRawDescriptor.has_value()) {
         GFXSTREAM_FATAL("Uninitialized external descriptor.");
@@ -1387,28 +1429,6 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
 
     GLuint glTiling = linearTiling ? GL_LINEAR_TILING_EXT : GL_OPTIMAL_TILING_EXT;
 
-    std::vector<uint8_t> prevContents;
-    readContents(&prevContents);
-
-    s_gles2.glDeleteTextures(1, &m_tex);
-    s_gles2.glDeleteFramebuffers(1, &m_fbo);
-    m_fbo = 0;
-    s_gles2.glDeleteFramebuffers(1, &m_scaleRotationFbo);
-    m_scaleRotationFbo = 0;
-    s_gles2.glDeleteFramebuffers(1, &m_yuv_conversion_fbo);
-    m_yuv_conversion_fbo = 0;
-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
-
-    s_gles2.glGenTextures(1, &m_tex);
-    s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
-
-    // HOST needed because we do not expose this to guest
-    s_gles2.glTexParameteriHOST(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, glTiling);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
     auto formatOpenglParamsOpt = GetFormatOpenglParameters(m_format);
     if (!formatOpenglParamsOpt) {
         const std::string formatString = ToString(m_format);
@@ -1417,6 +1437,29 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
     }
     const FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
 
+    const bool clearOnImport = !preserveContent && m_fastBlitSupported &&
+                               m_format == GfxstreamFormat::R8G8B8A8_UNORM;
+    std::vector<uint8_t> prevContents;
+    if (!clearOnImport && !readContents(&prevContents)) return false;
+
+    // Keep the original GL backing available if the import or clear fails.
+    GLuint texture = 0;
+    s_gles2.glGenTextures(1, &texture);
+    if (!texture) return false;
+    s_gles2.glBindTexture(GL_TEXTURE_2D, texture);
+    if (s_gles2.glGetError() != GL_NO_ERROR) {
+        s_gles2.glDeleteTextures(1, &texture);
+        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
+        return false;
+    }
+
+    // HOST needed because we do not expose this to guest
+    s_gles2.glTexParameteriHOST(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, glTiling);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
     s_gles2.glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, formatOpenglParams.internalFormat,
                                  m_width, m_height, m_memoryObject, 0);
 
@@ -1424,17 +1467,37 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
         m_format == GfxstreamFormat::B10G10R10A2_UNORM) {
         s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
         s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-        m_BRSwizzle = true;
-    } else {
-        m_BRSwizzle = false;
     }
 
-    m_eglImage = s_egl.eglCreateImageKHR(
+    EGLImageKHR image = s_egl.eglCreateImageKHR(
             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
-            (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
+            (EGLClientBuffer)SafePointerFromUInt(texture), NULL);
+    if (s_gles2.glGetError() != GL_NO_ERROR || !image ||
+        (clearOnImport && !clearImportedRgba8(texture))) {
+        if (image) s_egl.eglDestroyImageKHR(m_display, image);
+        s_gles2.glDeleteTextures(1, &texture);
+        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
+        return false;
+    }
 
-    replaceContents(prevContents.data(), prevContents.size());
+    s_gles2.glDeleteTextures(1, &m_tex);
+    if (m_fbo) s_gles2.glDeleteFramebuffers(1, &m_fbo);
+    m_fbo = 0;
+    if (m_scaleRotationFbo) s_gles2.glDeleteFramebuffers(1, &m_scaleRotationFbo);
+    m_scaleRotationFbo = 0;
+    if (m_yuv_conversion_fbo) s_gles2.glDeleteFramebuffers(1, &m_yuv_conversion_fbo);
+    m_yuv_conversion_fbo = 0;
+    if (m_eglImage) s_egl.eglDestroyImageKHR(m_display, m_eglImage);
 
+    m_tex = texture;
+    m_eglImage = image;
+    m_BRSwizzle = m_format == GfxstreamFormat::B8G8R8A8_UNORM ||
+                  m_format == GfxstreamFormat::B10G10R10A2_UNORM;
+    if (!clearOnImport) return replaceContents(prevContents.data(), prevContents.size());
+
+    // The first consumer can be Vulkan, which doesn't wait on an EGL image fence.
+    m_needFormatCheck = false;
+    s_gles2.glFinish();
     return true;
 }
 
