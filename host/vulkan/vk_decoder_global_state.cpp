@@ -11075,13 +11075,33 @@ class VkDecoderGlobalState::Impl {
     // Only VK_IMAGE_TILING_OPTIMAL images are ever stored as BC3 (decideAstcBc3), so the linear
     // and buffer features stay what mode 0 reports: with mode 2 the default, what a guest is
     // told changes only where it has to.
-    static void intersectFormatProperties(VkFormatProperties* pFormatProp,
-                                          const VkFormatProperties& other) {
-        pFormatProp->optimalTilingFeatures &= other.optimalTilingFeatures;
+    template <class Query>
+    static void intersectFormatProperties(VkFormatProperties* props, VkPhysicalDevice device,
+                                          VkFormat other, const Query& query) {
+        VkFormatProperties otherProps = {};
+        query(device, other, &otherProps);
+        props->optimalTilingFeatures &= otherProps.optimalTilingFeatures;
     }
-    static void intersectFormatProperties(VkFormatProperties2* pFormatProp,
-                                          const VkFormatProperties& other) {
-        intersectFormatProperties(&pFormatProp->formatProperties, other);
+    template <class Query>
+    static void intersectFormatProperties(VkFormatProperties2* props, VkPhysicalDevice device,
+                                          VkFormat other, const Query& query) {
+        // Use the same core/KHR entry point, but never let the BC3 query overwrite the
+        // guest's pNext chain or truncate its 64-bit feature flags.
+        auto* props3 = vk_find_struct<VkFormatProperties3>(props);
+        VkFormatProperties3 other3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+        VkFormatProperties2 other2 = {
+            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+            .pNext = props3 ? &other3 : nullptr,
+        };
+        query(device, other, &other2);
+        props->formatProperties.optimalTilingFeatures &= other2.formatProperties.optimalTilingFeatures;
+        if (props3) {
+            // The legacy result is masked again for emulated images. Apply
+            // the same limits to overlapping bits without narrowing flags2.
+            constexpr VkFormatFeatureFlags2 highBits = ~VkFormatFeatureFlags2{UINT32_MAX};
+            props3->optimalTilingFeatures &= other3.optimalTilingFeatures &
+                                             (kEmulatedTextureOptimalTilingMask | highBits);
+        }
     }
 
     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
@@ -11205,9 +11225,8 @@ class VkDecoderGlobalState::Impl {
             // format can be stored as BC3 or as RGBA8; report only what both support.
             const VkFormat other = CompressedImageInfo::getOtherOutputFormatWithoutImage(format);
             if (other != VK_FORMAT_UNDEFINED) {
-                VkFormatProperties otherProps = {};
-                vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, other, &otherProps);
-                intersectFormatProperties(pFormatProperties, otherProps);
+                intersectFormatProperties(pFormatProperties, physicalDevice, other,
+                                          getPhysicalDeviceFormatPropertiesFunc);
             }
             maskFormatPropertiesForEmulatedTextures(pFormatProperties);
             maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);

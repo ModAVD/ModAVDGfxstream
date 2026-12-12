@@ -1868,26 +1868,26 @@ void VkEmulation::initFeatures(Features features) {
                                                               : nullptr,
                 mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
             const std::string missing = astcBc3MissingHostSupport(setting.mode, caps);
-            if (!missing.empty()) return missing;
             GFXSTREAM_INFO(
-                "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
-                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x)",
+                "MAS: ASTC BC3 host check: subgroupSize=%u minSubgroupSize=%u "
+                "ops=0x%x BC3_SRGB=0x%x BC3_UNORM=0x%x -> %s%s",
                 caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
-                caps.bc3SrgbFeatures, caps.bc3UnormFeatures);
-            if (!GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice)) {
-                return "an AstcToBc3 compute pipeline that builds";
-            }
-            return "";
+                caps.bc3SrgbFeatures, caps.bc3UnormFeatures,
+                missing.empty() ? "ok" : "lacks ", missing.c_str());
+            return missing;
+        };
+        auto pipelineBuilds = [&]() {
+            return GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice);
         };
         std::string blocker;
         bool hostRefused = false;
         const AstcBc3Mode mode = resolveAstcBc3Mode(
             setting, mAstcLdrEmulationMode == AstcEmulationMode::Gpu,
-            mFeatures.VulkanSnapshots.enabled(), hostMissing, &blocker, &hostRefused);
+            mFeatures.VulkanSnapshots.enabled(), hostMissing, pipelineBuilds, &blocker, &hostRefused);
         GpuDecompressionPipelineManager::setAstcBc3Mode(mode);
         // The one line that says the mode and where it came from (problem reports go by it).
         const std::string modeLine = astcBc3ModeLine(setting, mode, blocker);
-        if (hostRefused || setting.source == AstcBc3ModeSource::EnvUnknown) {
+        if (astcBc3ModeWarning(setting, hostRefused)) {
             GFXSTREAM_WARNING("%s", modeLine.c_str());
         } else {
             GFXSTREAM_INFO("%s", modeLine.c_str());

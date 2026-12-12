@@ -219,6 +219,11 @@ TEST(AstcBc3Policy, ConfigBlocker) {
 // allows, and any "no" gives Off, the same mode =0 gives.
 TEST(AstcBc3Policy, Resolve) {
     int asked = 0;
+    int builds = 0;
+    auto pipelineOk = [&]() {
+        ++builds;
+        return true;
+    };
     auto hostOk = [&asked]() -> std::string {
         ++asked;
         return "";
@@ -232,62 +237,79 @@ TEST(AstcBc3Policy, Resolve) {
 
     // Unset: mode 2 on a host that can.
     auto def = astcBc3SettingFromEnv("");
-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, &blocker, &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, pipelineOk, &blocker, &hostRefused),
               AstcBc3Mode::ColorOnly);
     EXPECT_EQ(blocker, "");
     EXPECT_FALSE(hostRefused);
     EXPECT_EQ(asked, 1);
+    EXPECT_EQ(builds, 1);
 
     // Unset on a host that cannot: Off, said why, the host was asked.
     asked = 0;
-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, &blocker, &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostLacks, pipelineOk, &blocker, &hostRefused),
               AstcBc3Mode::Off);
     EXPECT_EQ(blocker, "this GPU lacks: subgroupSize >= 16 (have 8)");
     EXPECT_TRUE(hostRefused);
     EXPECT_EQ(asked, 1);
+    EXPECT_EQ(builds, 1);
+
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, hostOk, [] { return false; }, &blocker,
+                                 &hostRefused),
+              AstcBc3Mode::Off);
+    EXPECT_EQ(blocker, "AstcToBc3 compute pipeline creation failed");
+    EXPECT_TRUE(hostRefused);
 
     // =0: Off without asking the host at all, even on one that could.
     asked = 0;
     const auto off = astcBc3SettingFromEnv("0");
-    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, &blocker, &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(off, true, false, hostOk, pipelineOk, &blocker, &hostRefused),
               AstcBc3Mode::Off);
     EXPECT_EQ(blocker, "");
     EXPECT_FALSE(hostRefused);
     // An unknown value: the same.
-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, &blocker,
-                                 &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("yes"), true, false, hostOk, pipelineOk,
+                                 &blocker, &hostRefused),
               AstcBc3Mode::Off);
     EXPECT_EQ(blocker, "");
     EXPECT_EQ(asked, 0);
 
     // CPU decoding / no emulation, and VulkanSnapshots: Off before the host is asked.
     for (const auto& s : {def, astcBc3SettingFromEnv("1"), astcBc3SettingFromEnv("2")}) {
-        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, &blocker, &hostRefused),
+        EXPECT_EQ(resolveAstcBc3Mode(s, false, false, hostOk, pipelineOk, &blocker, &hostRefused),
                   AstcBc3Mode::Off);
         EXPECT_NE(blocker, "");
         EXPECT_FALSE(hostRefused);
-        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, &blocker, &hostRefused),
+        EXPECT_EQ(resolveAstcBc3Mode(s, true, true, hostOk, pipelineOk, &blocker, &hostRefused),
                   AstcBc3Mode::Off);
         EXPECT_NE(blocker.find("VulkanSnapshots"), std::string::npos);
         EXPECT_FALSE(hostRefused);
     }
     EXPECT_EQ(asked, 0);
+    EXPECT_EQ(builds, 1);
 
     // =1 and =2 mean what they did.
-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, &blocker,
-                                 &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("1"), true, false, hostOk, pipelineOk,
+                                 &blocker, &hostRefused),
               AstcBc3Mode::All);
-    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, &blocker,
-                                 &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(astcBc3SettingFromEnv("2"), true, false, hostOk, pipelineOk,
+                                 &blocker, &hostRefused),
               AstcBc3Mode::ColorOnly);
     // No host check given: refused, never on by accident.
-    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, &blocker, &hostRefused),
+    EXPECT_EQ(resolveAstcBc3Mode(def, true, false, nullptr, pipelineOk, &blocker, &hostRefused),
               AstcBc3Mode::Off);
     EXPECT_TRUE(hostRefused);
+    EXPECT_EQ(builds, 3);
 }
 
 // The startup line, word for word (problem reports and the device test scripts go by it).
 TEST(AstcBc3Policy, ModeLine) {
+    EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv(""), true));
+    EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv("0"), false));
+    EXPECT_TRUE(astcBc3ModeWarning(astcBc3SettingFromEnv("yes"), false));
+    for (const auto* env : {"1", "2"}) {
+        EXPECT_TRUE(astcBc3ModeWarning(astcBc3SettingFromEnv(env), true));
+        EXPECT_FALSE(astcBc3ModeWarning(astcBc3SettingFromEnv(env), false));
+    }
     const std::string two =
         "MAS: GPU ASTC emulation, ASTC BC3 mode 2 (only SRGB colour textures that are safe as BC3, "
         "the rest RGBA8)";
@@ -312,6 +334,10 @@ TEST(AstcBc3Policy, ModeLine) {
                               "ASTC is not emulated on the GPU"),
               "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=1; "
               "mode 1 not used: ASTC is not emulated on the GPU");
+    EXPECT_EQ(astcBc3ModeLine(astcBc3SettingFromEnv("2"), AstcBc3Mode::Off,
+                              "AstcToBc3 compute pipeline creation failed"),
+              "MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=2; "
+              "mode 2 not used: AstcToBc3 compute pipeline creation failed");
 }
 
 TEST(AstcBc3Policy, OffDecodesEverythingToRgba8) {
@@ -1194,6 +1220,14 @@ TEST(AstcBc3Policy, ImageDescFromCreateInfo) {
     EXPECT_TRUE(astcBc3ImageDesc(ci).hasFormatList);
     list.viewFormatCount = 0;
     EXPECT_FALSE(astcBc3ImageDesc(ci).hasFormatList);
+    ci.flags = 0;
+    VkExternalMemoryImageCreateInfo external = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, 0};
+    list.pNext = &external;
+    EXPECT_EQ(colorOnly(astcBc3ImageDesc(ci)), AstcBc3Reason::Transcoded);
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    EXPECT_EQ(colorOnly(astcBc3ImageDesc(ci)), AstcBc3Reason::ExternalMemory);
+    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::All, astcBc3ImageDesc(ci)).bc3);
 }
 
 }  // namespace

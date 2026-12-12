@@ -151,6 +151,10 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
             reinterpret_cast<const VkImageFormatListCreateInfo*>(s)->viewFormatCount > 0) {
             desc.hasFormatList = true;
         }
+        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
+            reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(s)->handleTypes != 0) {
+            desc.hasExternalMemory = true;
+        }
     }
     return desc;
 }
@@ -198,6 +202,7 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
     if (image.arrayLayers != 1) return {false, AstcBc3Reason::MultiLayer};
     if (image.flags != 0) return {false, AstcBc3Reason::Flags};
     if (image.hasFormatList) return {false, AstcBc3Reason::FormatList};
+    if (image.hasExternalMemory) return {false, AstcBc3Reason::ExternalMemory};
     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -261,6 +266,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "has create flags";
         case AstcBc3Reason::FormatList:
             return "has a view format list";
+        case AstcBc3Reason::ExternalMemory:
+            return "uses external memory";
         case AstcBc3Reason::Usage:
             return "usage beyond sampled and transfer";
         case AstcBc3Reason::Tiling:
@@ -318,6 +325,7 @@ std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool v
 AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
                                bool vulkanSnapshots,
                                const std::function<std::string()>& hostMissing,
+                               const std::function<bool()>& pipelineBuilds,
                                std::string* blocker, bool* hostRefused) {
     *blocker = astcBc3ConfigBlocker(setting.mode, gpuAstcEmulation, vulkanSnapshots);
     *hostRefused = false;
@@ -326,10 +334,19 @@ AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulat
     const std::string missing = hostMissing ? hostMissing() : std::string("no host check");
     if (!missing.empty()) {
         *blocker = "this GPU lacks: " + missing;
-        *hostRefused = true;
-        return AstcBc3Mode::Off;
+    } else if (!pipelineBuilds || !pipelineBuilds()) {
+        *blocker = "AstcToBc3 compute pipeline creation failed";
+    } else {
+        return setting.mode;
     }
-    return setting.mode;
+    *hostRefused = true;
+    return AstcBc3Mode::Off;
+}
+
+bool astcBc3ModeWarning(const AstcBc3Setting& setting, bool hostRefused) {
+    return setting.source == AstcBc3ModeSource::EnvUnknown ||
+           (setting.source == AstcBc3ModeSource::Env && setting.mode != AstcBc3Mode::Off &&
+            hostRefused);
 }
 
 namespace {

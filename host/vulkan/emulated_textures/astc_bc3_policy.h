@@ -74,14 +74,17 @@ AstcBc3Setting astcBc3SettingFromEnv(const std::string& value);
 std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots);
 
 // The mode VkEmulation::initFeatures sets: setting.mode, or Off if astcBc3ConfigBlocker() or
-// the host says no. `hostMissing` is only called for mode 1 / 2 that the configuration allows
-// (it queries the GPU and builds the pipeline) and returns what the host lacks, "" for nothing.
-// `blocker` gets why setting.mode was not used ("" if it was), `hostRefused` whether the host
-// was the reason (logged as a warning).
+// the host says no. Query the GPU only for modes 1 / 2 that the configuration allows, then
+// build a test pipeline only if the GPU reports all required features. `blocker` gets why
+// setting.mode was not used ("" if it was), `hostRefused` whether the host was the reason.
 AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulation,
                                bool vulkanSnapshots,
                                const std::function<std::string()>& hostMissing,
+                               const std::function<bool()>& pipelineBuilds,
                                std::string* blocker, bool* hostRefused);
+
+// The default falls back to RGBA8 on unsupported GPUs as part of normal startup.
+bool astcBc3ModeWarning(const AstcBc3Setting& setting, bool hostRefused);
 
 // The one startup line that says which mode is used and where it came from, for example
 //   MAS: GPU ASTC emulation, ASTC BC3 mode 2 (...), from the default (ANDROID_EMU_VK_ASTC_BC3
@@ -103,6 +106,7 @@ enum class AstcBc3Reason {
     MultiLayer,   // more than one array layer (cube maps too)
     Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
     FormatList,   // a VkImageFormatListCreateInfo in pNext
+    ExternalMemory,  // external memory requires a compatible backing format
     Usage,        // usage other than SAMPLED / TRANSFER_SRC / TRANSFER_DST
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
     Samples,      // more than one sample
@@ -132,6 +136,7 @@ struct AstcBc3ImageDesc {
     VkImageCreateFlags flags = 0;
     // A VkImageFormatListCreateInfo with at least one format is chained in pNext.
     bool hasFormatList = false;
+    bool hasExternalMemory = false;
 };
 
 AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo);
@@ -148,7 +153,7 @@ struct AstcBc3Decision {
 // compatible image cannot be 3D; 1D cannot hold 4x4 blocks) with one array layer (such a view
 // must have one layer unless maintenance6 is enabled, which the host does not do), and a plain
 // sampled texture: no create
-// flags and no format list (so no views of another format, no cube / array / sparse use),
+// flags, external memory or format list (so no views of another format, no cube / array / sparse use),
 // VK_IMAGE_TILING_OPTIMAL, one sample, usage only SAMPLED / TRANSFER_SRC / TRANSFER_DST (no
 // attachment or storage use, which BC3 cannot have). Sizes that are not multiples of 4 are fine:
 // the shader clamps its reads to the level (astcBc3SourceTexel); only with

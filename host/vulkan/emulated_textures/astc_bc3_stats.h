@@ -139,6 +139,8 @@ class AstcBc3Stats {
                 return "flags";
             case AstcBc3Reason::FormatList:
                 return "formatList";
+            case AstcBc3Reason::ExternalMemory:
+                return "external";
             case AstcBc3Reason::Usage:
                 return "usage";
             case AstcBc3Reason::Tiling:
