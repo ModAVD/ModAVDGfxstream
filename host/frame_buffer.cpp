@@ -2769,7 +2769,7 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
     m_lastPostedColorBuffer = p_colorbuffer;
 
     colorBuffer->touch();
-    if (m_subWin) {
+    auto postToWindow = [&] {
         Post postCmd;
         postCmd.cmd = PostCmd::Post;
         postCmd.cb = colorBuffer.get();
@@ -2778,6 +2778,17 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
         postCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
         sendPostWorkerCmd(std::move(postCmd));
         ret = AsyncResult::OK_AND_CALLBACK_SCHEDULED;
+    };
+#ifdef _WIN32
+    // Queue the window post only after the main display readback callbacks.
+    // Otherwise presentation can race readback and the mapped PBO itself
+    // can contain pixels from two frames (ModAVD/ModAVD#431).
+    const bool recordFirst = m_subWin && m_onPost.count(0) && asyncReadbackSupported();
+#else
+    constexpr bool recordFirst = false;
+#endif
+    if (m_subWin) {
+        if (!recordFirst) postToWindow();
     } else {
         // If there is no sub-window, don't display anything, the client will
         // rely on m_onPost to get the pixels instead.
@@ -2867,6 +2878,7 @@ AsyncResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer, Post::Completi
         }
     }
 
+    if (recordFirst) postToWindow();
     if (!m_subWin) {  // m_subWin is supposed to be false
         decColorBufferRefCountLocked(p_colorbuffer);
     }
