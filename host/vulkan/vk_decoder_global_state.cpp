@@ -11066,9 +11066,15 @@ class VkDecoderGlobalState::Impl {
     }
 
     void maskFormatPropertiesForEmulatedTextures(VkFormatProperties2* pFormatProp) {
-        pFormatProp->formatProperties.linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
-        pFormatProp->formatProperties.optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
-        pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+        maskFormatPropertiesForEmulatedTextures(&pFormatProp->formatProperties);
+        // Apply the same emulation limits with or without a BC3 alternative.
+        // Storage and depth features do not apply to the emulated color formats.
+        if (auto* props3 = vk_find_struct<VkFormatProperties3>(pFormatProp)) {
+            constexpr auto transfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+            props3->linearTilingFeatures &= kEmulatedTextureBufferFeatureMask | transfer;
+            props3->optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask | transfer;
+            props3->bufferFeatures &= kEmulatedTextureBufferFeatureMask;
+        }
     }
 
     // MAS local (ModAVD/ModAVD#254): keeps only the optimal tiling features `other` has as well.
@@ -11095,13 +11101,7 @@ class VkDecoderGlobalState::Impl {
         };
         query(device, other, &other2);
         props->formatProperties.optimalTilingFeatures &= other2.formatProperties.optimalTilingFeatures;
-        if (props3) {
-            // The legacy result is masked again for emulated images. Apply
-            // the same limits to overlapping bits without narrowing flags2.
-            constexpr VkFormatFeatureFlags2 highBits = ~VkFormatFeatureFlags2{UINT32_MAX};
-            props3->optimalTilingFeatures &= other3.optimalTilingFeatures &
-                                             (kEmulatedTextureOptimalTilingMask | highBits);
-        }
+        if (props3) props3->optimalTilingFeatures &= other3.optimalTilingFeatures;
     }
 
     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
