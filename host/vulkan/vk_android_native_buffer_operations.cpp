@@ -317,10 +317,9 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
         return nullptr;
     }
 
-    // Allocate a staging memory and set up the staging buffer.
-    // TODO: Make this shared as well if we can get that to
-    // work on Windows with NVIDIA.
-    {
+    // Only the CPU readback path of vkQueueSignalReleaseImageANDROID uses staging.
+    // The presentation path is fixed for the lifetime of this image.
+    if (!out->mUseVulkanNativeImage) {
         VkBufferCreateInfo stagingBufferCreateInfo = {
             VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             0,
@@ -393,12 +392,12 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
             VK_ANB_ERR("VK_ANDROID_native_buffer: could not map staging buffer.");
             return nullptr;
         }
-    }
 
-    debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
-                                   out->mColorBufferHandle);
-    debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
-                                   out->mColorBufferHandle);
+        debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
+                                       out->mColorBufferHandle);
+        debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
+                                       out->mColorBufferHandle);
+    }
 
     out->mQsriWaitFencePool = std::make_unique<AndroidNativeBufferInfo::QsriWaitFencePool>(
         out->mDeviceDispatch, out->mDevice);
