@@ -16,32 +16,54 @@
 #include <common/gles_buffer.h>
 #include <common/gles_context.h>
 #include <string.h>
-#include <limits.h>
+#include <algorithm>
+#include <stdlib.h>
+#include <new>
 
-bool  GLESbuffer::setBuffer(GLuint size,GLuint usage,const GLvoid* data) {
+bool GLESbuffer::setBuffer(GLuint size, GLuint usage, const GLvoid* data) {
+    std::lock_guard<std::mutex> lock(m_dataLock);
+    // A null initial value only defines the GPU store. Do not keep the
+    // previous CPU copy across glBufferData, even for the same size.
+    if (!data || !size) {
+        releaseData();
+    } else {
+        if (!m_data || size != m_size) {
+            auto* next = new (std::nothrow) unsigned char[size];
+            if (!next) return false;
+            releaseData();
+            m_data = next;
+        }
+        memcpy(m_data, data, size);
+    }
     m_size = size;
     m_usage = usage;
-    if(m_data) {
-        delete [] m_data;
-        m_data = NULL;
-    }
-    m_data = new unsigned char[size];
-    if(m_data) {
-        if(data) {
-            memcpy(m_data,data,size);
-        }
-        m_conversionManager.clear();
-        m_conversionManager.addRange(Range(0,m_size));
-        return true;
-    }
-    return false;
+    m_conversionManager.clear();
+    m_conversionManager.addRange(Range(0, m_size));
+    return true;
 }
 
-bool  GLESbuffer::setSubBuffer(GLuint offset, GLuint size, const GLvoid* data) {
-    if (UINT_MAX - offset < size) return false;
-    if(offset + size > m_size) return false;
-    memcpy(m_data+offset,data,size);
-    m_conversionManager.addRange(Range(offset,size));
+unsigned char* GLESbuffer::ensureDataLocked() {
+    // Let the allocator provide zeroed pages. Explicitly clearing the
+    // entire shadow here can make even a small sub-update touch every page.
+    if (!m_data && m_size) {
+        m_data = static_cast<unsigned char*>(::calloc(m_size, 1));
+        m_callocShadow = m_data != nullptr;
+    }
+    return m_data;
+}
+
+GLvoid* GLESbuffer::getData() {
+    std::lock_guard<std::mutex> lock(m_dataLock);
+    return ensureDataLocked();
+}
+
+bool GLESbuffer::setSubBuffer(GLuint offset, GLuint size, const GLvoid* data) {
+    std::lock_guard<std::mutex> lock(m_dataLock);
+    if (offset > m_size || size > m_size - offset) return false;
+    if (!size) return true;
+    if (!data || !ensureDataLocked()) return false;
+    memcpy(m_data + offset, data, size);
+    m_conversionManager.addRange(Range(offset, size));
     m_conversionManager.merge();
     return true;
 }
@@ -51,10 +73,18 @@ void  GLESbuffer::getConversions(const RangeList& rIn,RangeList& rOut) {
         rOut.merge();
 }
 
-GLESbuffer::~GLESbuffer() {
-    if(m_data) {
-        delete [] m_data;
+void GLESbuffer::releaseData() {
+    if (m_callocShadow) {
+        ::free(m_data);
+        m_callocShadow = false;
+    } else {
+        delete[] m_data;
     }
+    m_data = nullptr;
+}
+
+GLESbuffer::~GLESbuffer() {
+    releaseData();
 }
 
 GLESbuffer::GLESbuffer(gfxstream::Stream* stream) : ObjectData(stream) {
@@ -89,7 +119,6 @@ void GLESbuffer::onSave(gfxstream::Stream* stream,
         dispatcher.glBindBuffer(GL_ARRAY_BUFFER, globalName);
         void * data = dispatcher.glMapBufferRange(GL_ARRAY_BUFFER, 0,
                     m_size, GL_MAP_READ_BIT);
-        assert(data);
         // BUG: 68051848
         // It is supposed to be fixed, but for safety we keep the fallback path
         // here.
@@ -102,8 +131,19 @@ void GLESbuffer::onSave(gfxstream::Stream* stream,
         }
         dispatcher.glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
     }
-    if (!mapSuccess) {
-        stream->write(m_data, m_size);
+    if (!mapSuccess && m_size) {
+        std::lock_guard<std::mutex> lock(m_dataLock);
+        if (m_data) {
+            stream->write(m_data, m_size);
+        } else {
+            // Keep the snapshot layout without allocating a full shadow.
+            static constexpr unsigned char zeros[4096] = {};
+            for (size_t left = m_size; left;) {
+                const size_t n = (std::min)(left, sizeof(zeros));
+                stream->write(zeros, n);
+                left -= n;
+            }
+        }
     }
 
     // TODO: m_conversionManager

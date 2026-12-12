@@ -531,7 +531,7 @@ GL_API void GL_APIENTRY  glBufferData( GLenum target, GLsizeiptr size, const GLv
     GLES_CM_TRACE()
     SET_ERROR_IF(!GLEScmValidate::bufferTarget(target),GL_INVALID_ENUM);
     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
-    ctx->setBufferData(target,size,data,usage);
+    if (!ctx->setBufferData(target, size, data, usage)) return;
     ctx->dispatcher().glBufferData(target, size, data, usage);
 }
 
@@ -540,7 +540,7 @@ GL_API void GL_APIENTRY  glBufferSubData( GLenum target, GLintptr offset, GLsize
     GLES_CM_TRACE()
     SET_ERROR_IF(!ctx->isBindedBuffer(target),GL_INVALID_OPERATION);
     SET_ERROR_IF(!GLEScmValidate::bufferTarget(target),GL_INVALID_ENUM);
-    SET_ERROR_IF(!ctx->setBufferSubData(target,offset,size,data),GL_INVALID_VALUE);
+    if (!ctx->setBufferSubData(target, offset, size, data)) return;
     ctx->dispatcher().glBufferSubData(target, offset, size, data);
 }
 

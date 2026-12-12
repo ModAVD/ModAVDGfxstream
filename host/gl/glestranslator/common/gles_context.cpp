@@ -964,19 +964,19 @@ ObjectDataPtr GLEScontext::loadObject(NamedObjectType type,
     }
 }
 
-const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize, bool isInt) {
+void GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize, bool isInt) {
     GLuint bufferName = m_arrayBuffer;
     GLESpointer* glesPointer = nullptr;
 
     if (m_currVaoState.it->second.legacy) {
         auto vertexAttrib = m_currVaoState.find(arrType);
         if (vertexAttrib == m_currVaoState.end()) {
-            return nullptr;
+            return;
         }
         glesPointer = m_currVaoState[arrType];
     } else {
         uint32_t attribIndex = (uint32_t)arrType;
-        if (attribIndex >= kMaxVertexAttributes) return nullptr;
+        if (attribIndex >= kMaxVertexAttributes) return;
         glesPointer = m_currVaoState.attribInfo().data() + (uint32_t)arrType;
     }
 
@@ -985,7 +985,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
         ObjectDataPtr vboObj = m_shareGroup->getObjectDataPtr(
                 NamedObjectType::VERTEXBUFFER, bufferName);
         if (!vboObj) {
-            return nullptr;
+            return;
         }
         GLESbuffer* vbo = static_cast<GLESbuffer*>(vboObj.get());
         if(offset >= vbo->getSize() || ((int)(vbo->getSize() - offset) < size)) {
@@ -993,15 +993,14 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
             GFXSTREAM_ERROR("Warning: Invalid pointer offset %u, arrType %d, type %d", offset,
                             arrType, type);
 #endif
-            return nullptr;
+            return;
         }
 
+        // Binding an offset does not require CPU access to the buffer.
         glesPointer->setBuffer(size,type,stride,std::move(vboObj),bufferName,offset,normalize, isInt);
-
-        return  static_cast<const unsigned char*>(vbo->getData()) +  offset;
+        return;
     }
     glesPointer->setArray(size,type,stride,data,dataSize,normalize,isInt);
-    return glesPointer->getArrayData();
 }
 
 void GLEScontext::enableArr(GLenum arr,bool enable) {
@@ -1481,14 +1480,26 @@ GLuint GLEScontext::getIndexedBuffer(GLenum target, GLuint index) {
 }
 
 
-GLvoid* GLEScontext::getBindedBuffer(GLenum target) {
-    GLuint bufferName = getBuffer(target);
-    if(!bufferName) return NULL;
-
-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
-            m_shareGroup
-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
-    return vbo->getData();
+const unsigned char* GLEScontext::getIndexData(GLsizei count, GLenum type, const GLvoid* indices) {
+    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER,
+                                             getBuffer(GL_ELEMENT_ARRAY_BUFFER));
+    auto* vbo = static_cast<GLESbuffer*>(obj.get());
+    const uint64_t offset = SafeUIntFromPointer(indices);
+    const uint64_t indexSize = type == GL_UNSIGNED_BYTE ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
+    // Validate before materializing a shadow. Only a valid, nonempty
+    // buffer can fail here because it ran out of memory.
+    if (!vbo || !vbo->getSize() || vbo->getSize() > INT32_MAX ||
+        offset > vbo->getSize() || count < 0 ||
+        static_cast<uint64_t>(count) * indexSize > vbo->getSize() - offset) {
+        setGLerror(GL_INVALID_OPERATION);
+        return nullptr;
+    }
+    auto* data = static_cast<const unsigned char*>(vbo->getData());
+    if (!data) {
+        setGLerror(GL_OUT_OF_MEMORY);
+        return nullptr;
+    }
+    return data + offset;
 }
 
 void GLEScontext::getBufferSize(GLenum target,GLint* param) {
@@ -1513,22 +1524,36 @@ void GLEScontext::getBufferUsage(GLenum target,GLint* param) {
 }
 
 bool GLEScontext::setBufferData(GLenum target,GLsizeiptr size,const GLvoid* data,GLenum usage) {
-    GLuint bufferName = getBuffer(target);
-    if(!bufferName) return false;
-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
-            m_shareGroup
-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
-    return vbo->setBuffer(size,usage,data);
+    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER, getBuffer(target));
+    auto* vbo = static_cast<GLESbuffer*>(obj.get());
+    if (!vbo) {
+        setGLerror(GL_INVALID_OPERATION);
+        return false;
+    }
+    if (!vbo->setBuffer(size, usage, data)) {
+        setGLerror(GL_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
 }
 
 bool GLEScontext::setBufferSubData(GLenum target,GLintptr offset,GLsizeiptr size,const GLvoid* data) {
-
-    GLuint bufferName = getBuffer(target);
-    if(!bufferName) return false;
-    GLESbuffer* vbo = static_cast<GLESbuffer*>(
-            m_shareGroup
-                    ->getObjectData(NamedObjectType::VERTEXBUFFER, bufferName));
-    return vbo->setSubBuffer(offset,size,data);
+    auto obj = m_shareGroup->getObjectDataPtr(NamedObjectType::VERTEXBUFFER, getBuffer(target));
+    auto* vbo = static_cast<GLESbuffer*>(obj.get());
+    if (!vbo) {
+        setGLerror(GL_INVALID_OPERATION);
+        return false;
+    }
+    if (offset < 0 || size < 0 || offset > vbo->getSize() ||
+        size > vbo->getSize() - offset || (size && !data)) {
+        setGLerror(GL_INVALID_VALUE);
+        return false;
+    }
+    if (!vbo->setSubBuffer(offset, size, data)) {
+        setGLerror(GL_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
 }
 
 void GLEScontext::setViewport(GLint x, GLint y, GLsizei width, GLsizei height) {

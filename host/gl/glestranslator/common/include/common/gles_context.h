@@ -276,7 +276,7 @@ public:
     void setVAOEverBound();
     GLuint getVertexArrayObject() const;
     bool vertexAttributesBufferBacked();
-    const GLvoid* setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize = false, bool isInt = false);
+    void setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize = false, bool isInt = false);
     virtual const GLESpointer* getPointer(GLenum arrType);
     virtual void setupArraysPointers(GLESConversionArrays& fArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct, bool* needEnablingPostDraw) = 0;
 
@@ -296,7 +296,7 @@ public:
     virtual void unbindBuffer(GLuint buffer);
     bool isBuffer(GLuint buffer);
     bool isBindedBuffer(GLenum target);
-    GLvoid* getBindedBuffer(GLenum target);
+    const unsigned char* getIndexData(GLsizei count, GLenum type, const GLvoid* indices);
     GLuint getBuffer(GLenum target);
     virtual GLuint getIndexedBuffer(GLenum target, GLuint index);
     void getBufferSize(GLenum target,GLint* param);

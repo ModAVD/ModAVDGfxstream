@@ -542,18 +542,9 @@ void GLESv2Context::drawWithEmulations(
     if (needClientVBOSetup && needAtt0PreDrawValidation() && count > 0) {
         if (isIndexed) {
             if (isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
-                const unsigned char* buf =
-                    static_cast<const unsigned char*>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
-                GLint iboSize = 0;
-                getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
-                uint64_t offset = SafeUIntFromPointer(indices);
-                uint64_t bpv = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
-                if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
-                    static_cast<uint64_t>(count) * bpv > static_cast<uint64_t>(iboSize) - offset) {
-                    setGLerror(GL_INVALID_OPERATION);
-                    return;
-                }
-                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, buf + offset)) + 1;
+                const auto* data = getIndexData(count, type, indices);
+                if (!data) return;
+                att0Count = static_cast<uint64_t>(findMaxIndex(count, type, data)) + 1;
             } else {
                 if (!indices) {
                     setGLerror(GL_INVALID_OPERATION);

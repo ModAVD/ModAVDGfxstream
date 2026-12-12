@@ -35,10 +35,9 @@ const GLvoid* GLESpointer::getArrayData() const {
 }
 
 GLvoid* GLESpointer::getBufferData() const {
-    return m_buffer
-                   ? static_cast<unsigned char*>(m_buffer->getData()) +
-                             m_buffOffset
-                   : nullptr;
+    if (!m_buffer || m_buffOffset >= m_buffer->getSize()) return nullptr;
+    auto* data = static_cast<unsigned char*>(m_buffer->getData());
+    return data ? data + m_buffOffset : nullptr;
 }
 
 const GLfloat* GLESpointer::getValues() const {

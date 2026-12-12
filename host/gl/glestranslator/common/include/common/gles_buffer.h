@@ -17,6 +17,7 @@
 #define GLES_BUFFER_H
 
 #include "render-utils/stream.h"
+#include <mutex>
 #include <stdio.h>
 #include <GLES/gl.h>
 #include <common/object_data.h>
@@ -32,7 +33,7 @@ public:
                 const getGlobalName_t& getGlobalName) override;
    GLuint getSize(){return m_size;};
    GLuint getUsage(){return m_usage;};
-   GLvoid* getData(){ return m_data;}
+   GLvoid* getData();
    bool  setBuffer(GLuint size,GLuint usage,const GLvoid* data);
    bool  setSubBuffer(GLuint offset, GLuint size, const GLvoid* data);
    void  getConversions(const RangeList& rIn,RangeList& rOut);
@@ -42,11 +43,18 @@ public:
    ~GLESbuffer();
 
 private:
+    unsigned char* ensureDataLocked();
+    void releaseData();
+    // A shared buffer can be read for the first time by multiple contexts.
+    // As before, callers must synchronize use of the returned bytes with
+    // mutations of the buffer.
+    mutable std::mutex m_dataLock;
     GLuint         m_size = 0;
     GLuint         m_usage = GL_STATIC_DRAW;
     unsigned char* m_data = nullptr;
     RangeList      m_conversionManager;
     bool           m_wasBound = false;
+    bool           m_callocShadow = false;
 };
 
 #endif

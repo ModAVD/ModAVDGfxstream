@@ -1890,11 +1890,12 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
         return false;
     }
 
+    GLenum pointerError = GL_INVALID_OPERATION;
     auto validatePointer = [&](GLESpointer* p) -> bool {
         if (!p || !p->isEnable()) {
             return true;
         }
-        if (p->getData() == nullptr || p->getSize() <= 0) {
+        if (p->getSize() <= 0) {
             return false;
         }
         uint64_t elemBytes = static_cast<uint64_t>(p->getSize()) * sGles1DataTypeSize(p->getType());
@@ -1904,7 +1905,12 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
             return false;
         }
         bool hasCapacityLimit = p->getAttribType() != GLESpointer::ARRAY || p->getDataCapacity() > 0;
-        return !hasCapacityLimit || neededBytes <= p->getDataCapacity();
+        if (hasCapacityLimit && neededBytes > p->getDataCapacity()) return false;
+        if (p->getData()) return true;
+        if (p->getAttribType() == GLESpointer::BUFFER && p->getDataCapacity()) {
+            pointerError = GL_OUT_OF_MEMORY;
+        }
+        return false;
     };
 
     const GLenum kFixedArrays[] = {
@@ -1916,7 +1922,7 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
     for (GLenum arrId : kFixedArrays) {
         auto it = m_currVaoState.find(arrId);
         if (it != m_currVaoState.end() && !validatePointer(it->second)) {
-            setGLerror(GL_INVALID_OPERATION);
+            setGLerror(pointerError);
             return false;
         }
     }
@@ -1924,13 +1930,13 @@ bool GLEScmContext::validateArraysForDraw(GLint first, GLsizei count, bool isInd
     if (m_coreProfileEngine) {
         auto it = m_currVaoState.find(GL_TEXTURE_COORD_ARRAY);
         if (it != m_currVaoState.end() && !validatePointer(it->second)) {
-            setGLerror(GL_INVALID_OPERATION);
+            setGLerror(pointerError);
             return false;
         }
     } else if (m_texCoords) {
         for (int i = 0; i < kMaxTextureUnits; ++i) {
             if (!validatePointer(&m_texCoords[i])) {
-                setGLerror(GL_INVALID_OPERATION);
+                setGLerror(pointerError);
                 return false;
             }
         }
@@ -2003,17 +2009,8 @@ void GLEScmContext::drawElements(GLenum mode, GLsizei count, GLenum type, const 
     drawValidate();
 
     if(isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER)) { // if vbo is binded take the indices from the vbo
-        const unsigned char* buf = static_cast<unsigned char *>(getBindedBuffer(GL_ELEMENT_ARRAY_BUFFER));
-        GLint iboSize = 0;
-        getBufferSize(GL_ELEMENT_ARRAY_BUFFER, &iboSize);
-        uint64_t offset = SafeUIntFromPointer(indices);
-        uint64_t indexSize = (type == GL_UNSIGNED_BYTE) ? 1 : (type == GL_UNSIGNED_SHORT ? 2 : 4);
-        if (!buf || iboSize < 0 || offset > static_cast<uint64_t>(iboSize) ||
-            static_cast<uint64_t>(count) * indexSize > static_cast<uint64_t>(iboSize) - offset) {
-            setGLerror(GL_INVALID_OPERATION);
-            return;
-        }
-        indices = buf + offset;
+        indices = getIndexData(count, type, indices);
+        if (!indices) return;
     } else if (!indices) {
         setGLerror(GL_INVALID_OPERATION);
         return;
