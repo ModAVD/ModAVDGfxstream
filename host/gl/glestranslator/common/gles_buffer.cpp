@@ -28,7 +28,7 @@ bool GLESbuffer::setBuffer(GLuint size, GLuint usage, const GLvoid* data) {
         releaseData();
     } else {
         if (!m_data || size != m_size) {
-            auto* next = static_cast<unsigned char*>(::calloc(size, 1));
+            auto* next = static_cast<unsigned char*>(::malloc(size));
             if (!next) return false;
             releaseData();
             m_data = next;
