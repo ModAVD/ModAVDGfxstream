@@ -31,7 +31,7 @@ shaders = [
 ]
 
 # Template for the compilation command
-command = "glslc -DDIM={dim} --target-env=vulkan1.1 -mfmt=num {input} -o {output}"
+command = "glslc {flags}-DDIM={dim} --target-env=vulkan1.1 -mfmt=num {input} -o {output}"
 
 output_dir = "compiled"
 
@@ -41,8 +41,12 @@ output_dir = "compiled"
 # dim: image dimension. Must be 1, 2 or 3 - for 1D, 2D and 3D respectively
 def compile(shader: str, dim: int):
     input = "{}.comp".format(shader)
-    output = os.path.join(output_dir, "{}_{}D.inl".format(shader, dim))
-    cmd = command.format(dim=dim, input=input, output=output)
+    # On NVIDIA the unoptimized 2D ETC2 pipelines can use tens of MiB
+    # of GPU memory. Match the names included by decompression_shaders.h.
+    etc2 = {"etc2_rgb8": "Etc2RGB8", "etc2_rgba8": "Etc2RGBA8"}
+    flags = "-O " if dim == 2 and shader in etc2 else ""
+    output = os.path.join(output_dir, "{}_{}D.inl".format(etc2.get(shader, shader), dim))
+    cmd = command.format(flags=flags, dim=dim, input=input, output=output)
     print("Executing: {}".format(cmd))
     ret = os.system(cmd)
     if ret != 0:
