@@ -1,7 +1,7 @@
 // Compute shader to perform ASTC decoding.
 //
 // Usage:
-// #include "AstcDecompressor.glsl"
+// #include "astc_decompressor.glsl"
 //
 // main() {
 //   uvec4 astcBlock = ... // read an ASTC block
@@ -33,7 +33,7 @@
 // Optimization ideas
 // ------------------
 //
-//   1. Use a uniform buffer instead of static arrays to load the tables in AstcLookupTables.glsl
+//   1. Use a uniform buffer instead of static arrays to load the tables in astc_lookup_tables.glsl
 //   2. Investigate using SSBO or sampled image instead of storage image for the input.
 //   3. Make decodeTrit() / decodeQuint() return a pair of values, since we always need at least 2
 //   4. Look into which queue we use to run the shader, some GPUs may have a separate compute queue.
@@ -48,7 +48,7 @@
 //   2. Add support for 3D slices.
 //   3. HDR support? Probably not worth it.
 
-#include "AstcLookupTables.glsl"
+#include "astc_lookup_tables.glsl"
 
 const uvec4 kErrorColor = uvec4(255, 0, 255, 255);  // beautiful magenta, as per the spec
 

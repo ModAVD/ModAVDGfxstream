@@ -19,8 +19,8 @@
 // https://www.khronos.org/registry/OpenGL/specs/gl/GLSLangSpec.4.60.html#operators
 
 #version 450
-#include "AstcUnquantMap.comp"
-#include "Common.comp"
+#include "astc_unquant_map.comp"
+#include "common.comp"
 
 precision highp int;
 

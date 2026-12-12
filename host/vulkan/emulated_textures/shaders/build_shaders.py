@@ -12,64 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+from pathlib import Path
+import subprocess
 
-# This script compiles the image decompression shaders.
-# glslc must be in the path for this script to work
-
-# The list of shaders to compile, without the .comp extension
-shaders = [
-    "astc",
-    "astc_to_rgb",
-    "astc_to_bc3",
-    "eac_r11_snorm",
-    "eac_r11_unorm",
-    "eac_rg11_snorm",
-    "eac_rg11_unorm",
-    "etc2_rgb8",
-    "etc2_rgba8",
-]
-
-# Template for the compilation command
-command = "glslc {flags}-DDIM={dim} --target-env=vulkan1.1 -mfmt=num {input} -o {output}"
-
-output_dir = "compiled"
-
-
-# Compiles a single shader
-# shader: shader name, without the .comp extension
-# dim: image dimension. Must be 1, 2 or 3 - for 1D, 2D and 3D respectively
-def compile(shader: str, dim: int):
-    input = "{}.comp".format(shader)
-    # On NVIDIA the unoptimized 2D ETC2 pipelines can use tens of MiB
-    # of GPU memory. Match the names included by decompression_shaders.h.
-    etc2 = {"etc2_rgb8": "Etc2RGB8", "etc2_rgba8": "Etc2RGBA8"}
-    flags = "-O " if dim == 2 and shader in etc2 else ""
-    output = os.path.join(output_dir, "{}_{}D.inl".format(etc2.get(shader, shader), dim))
-    cmd = command.format(flags=flags, dim=dim, input=input, output=output)
-    print("Executing: {}".format(cmd))
-    ret = os.system(cmd)
-    if ret != 0:
-        print("Compiling {} failed.".format(input))
-        exit(ret)
+# Keep the SPIR-V filenames in sync with decompression_shaders.h.
+SHADERS = {
+    "astc": "Astc",
+    "astc_to_rgb": "AstcToRgb",
+    "astc_to_bc3": "AstcToBc3",
+    "eac_r11_snorm": "EacR11Snorm",
+    "eac_r11_unorm": "EacR11Unorm",
+    "eac_rg11_snorm": "EacRG11Snorm",
+    "eac_rg11_unorm": "EacRG11Unorm",
+    "etc2_rgb8": "Etc2RGB8",
+    "etc2_rgba8": "Etc2RGBA8",
+}
 
 
 def main():
-    # Set the current working directory where the script is located
-    os.chdir(os.path.dirname(os.path.realpath(__file__)))
-    print("Compiling shaders in", os.getcwd())
-
-    # Make sure the shaders are all properly formatted
-    ret = os.system("clang-format -i *.comp *.glsl")
-    if ret != 0:
-        print("Running clang-format failed. Make sure it is available in your PATH.")
-        exit(ret)
-
-    os.makedirs(output_dir, exist_ok=True)
-
-    for shader in shaders:
+    root = Path(__file__).resolve().parent
+    (root / "compiled").mkdir(exist_ok=True)
+    for source, name in SHADERS.items():
         for dim in range(1, 4):
-            compile(shader, dim)
+            # On NVIDIA the unoptimized 2D ETC2 pipelines can use tens of MiB of GPU memory.
+            optimize = dim == 2 and source in ("etc2_rgb8", "etc2_rgba8")
+            output = f"compiled/{name}_{dim}D.inl"
+            cmd = ["glslc", f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num"]
+            if optimize:
+                cmd.append("-O")
+            cmd.extend([f"{source}.comp", "-o", output])
+            print("Executing:", *cmd)
+            subprocess.run(cmd, cwd=root, check=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #version 450
-#include "AstcDecompressor.glsl"
-#include "Common.comp"
+#include "astc_decompressor.glsl"
+#include "common.comp"
 
 precision highp int;
 
