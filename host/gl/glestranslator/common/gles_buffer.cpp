@@ -28,7 +28,7 @@ bool GLESbuffer::setBuffer(GLuint size, GLuint usage, const GLvoid* data) {
         releaseData();
     } else {
         if (!m_data || size != m_size) {
-            auto* next = new (std::nothrow) unsigned char[size];
+            auto* next = static_cast<unsigned char*>(::calloc(size, 1));
             if (!next) return false;
             releaseData();
             m_data = next;
@@ -47,7 +47,6 @@ unsigned char* GLESbuffer::ensureDataLocked() {
     // entire shadow here can make even a small sub-update touch every page.
     if (!m_data && m_size) {
         m_data = static_cast<unsigned char*>(::calloc(m_size, 1));
-        m_callocShadow = m_data != nullptr;
     }
     return m_data;
 }
@@ -74,12 +73,7 @@ void  GLESbuffer::getConversions(const RangeList& rIn,RangeList& rOut) {
 }
 
 void GLESbuffer::releaseData() {
-    if (m_callocShadow) {
-        ::free(m_data);
-        m_callocShadow = false;
-    } else {
-        delete[] m_data;
-    }
+    ::free(m_data);
     m_data = nullptr;
 }
 
@@ -91,7 +85,15 @@ GLESbuffer::GLESbuffer(gfxstream::Stream* stream) : ObjectData(stream) {
     m_size = stream->getBe32();
     m_usage = stream->getBe32();
     if (m_size) {
-        m_data = new unsigned char[m_size];
+        if (!ensureDataLocked()) {
+            // As with a failed throwing new[], do not continue parsing a
+            // snapshot with the stream still pointing at the buffer payload.
+#ifdef __cpp_exceptions
+            throw std::bad_alloc();
+#else
+            ::abort();
+#endif
+        }
         stream->read(m_data, m_size);
         // TODO: m_conversionManager loading
         m_conversionManager.addRange(Range(0,m_size));

@@ -54,7 +54,6 @@ private:
     unsigned char* m_data = nullptr;
     RangeList      m_conversionManager;
     bool           m_wasBound = false;
-    bool           m_callocShadow = false;
 };
 
 #endif
