@@ -735,14 +735,18 @@ class VkEmulation {
 
     vk_util::YcbcrSamplerPool mYcbcrSamplerPool;
 
-    // 128 mb staging buffer (really, just a few 4K frames or one 4k HDR frame)
-    // ought to be big enough for anybody!
-    static constexpr VkDeviceSize kDefaultStagingBufferSize = 128ULL * 1048576ULL;
+    // Keep the existing transfer limit without committing its full size at startup.
+    static constexpr VkDeviceSize kInitialStagingBufferSize = 16ULL * 1048576ULL;
+    static constexpr VkDeviceSize kMaxStagingBufferSize = 128ULL * 1048576ULL;
+
+    bool ensureStagingBufferSizeLocked(VkDeviceSize size) REQUIRES(mMutex);
 
     struct StagingBuffer {
         VkDeviceMemory mMemory = VK_NULL_HANDLE;
         VkBuffer mBuffer = VK_NULL_HANDLE;
-        VkDeviceSize mAllocationSize;
+        VkDeviceSize mAllocationSize = 0;
+        // VkMemoryRequirements may be rounded up; the actual VkBuffer is not.
+        VkDeviceSize mBufferSize = 0;
         void* mMappedPtr = nullptr;
         bool mIsHostCoherent = false;
 
@@ -758,6 +762,7 @@ class VkEmulation {
 
     // Staging buffer to perform reads and updates on color buffers.
     StagingBuffer mStaging GUARDED_BY(mMutex);
+    bool mStagingFencePending GUARDED_BY(mMutex) = false;
 
     // ColorBuffers are intended to back the guest's shareable images.
     // For example:
