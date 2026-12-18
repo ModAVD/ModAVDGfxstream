@@ -304,6 +304,9 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult bufCreateRes = vk->vkCreateBuffer(device, &bufCi, nullptr, &mBuffer);
     if (bufCreateRes != VK_SUCCESS) {
+        // Failed Vulkan calls need not leave output arguments untouched. Only
+        // pass successfully created resources to destroy() on the retry path.
+        mBuffer = VK_NULL_HANDLE;
         GFXSTREAM_ERROR("Failed to create staging buffer. Error: %s [%d].",
                         string_VkResult(bufCreateRes), bufCreateRes);
         return false;
@@ -348,6 +351,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult allocRes = vk->vkAllocateMemory(device, &allocInfo, nullptr, &mMemory);
     if (allocRes != VK_SUCCESS) {
+        mMemory = VK_NULL_HANDLE;
         GFXSTREAM_ERROR("%s: failed in vkAllocateMemory: %s [%d]", __func__,
                         string_VkResult(allocRes), allocRes);
         return false;
@@ -355,6 +359,7 @@ bool VkEmulation::StagingBuffer::create(VulkanDispatch* vk, VkDevice device,
 
     VkResult mapRes = vk->vkMapMemory(device, mMemory, 0, VK_WHOLE_SIZE, 0, &mMappedPtr);
     if (mapRes != VK_SUCCESS) {
+        mMappedPtr = nullptr;
         GFXSTREAM_ERROR("%s: failed in vkMapMemory: %s", __func__, string_VkResult(mapRes));
         return false;
     }
