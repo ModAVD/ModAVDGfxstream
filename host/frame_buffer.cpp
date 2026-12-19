@@ -640,7 +640,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
                                      size_t bytesSize);
     bool invalidateColorBufferForVk(HandleType colorBufferHandle);
 
-    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
+    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle,
+                                                         bool forVirtioBlob);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -4523,7 +4524,7 @@ bool FrameBuffer::Impl::invalidateColorBufferForVk(HandleType colorBufferHandle)
 }
 
 std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportColorBuffer(
-    HandleType colorBufferHandle) {
+    HandleType colorBufferHandle, bool forVirtioBlob) {
     AutoLock mutex(m_lock);
 
     auto colorBuffer = findColorBuffer(colorBufferHandle);
@@ -4531,6 +4532,9 @@ std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportColorBuffer(
         return std::nullopt;
     }
 
+    if (forVirtioBlob && m_emulationVk) {
+        m_emulationVk->markColorBufferFromVirtioBlob(colorBufferHandle);
+    }
     return colorBuffer->exportBlob();
 }
 
@@ -5544,8 +5548,9 @@ bool FrameBuffer::invalidateColorBufferForVk(HandleType colorBufferHandle) {
     return mImpl->invalidateColorBufferForVk(colorBufferHandle);
 }
 
-std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(HandleType colorBufferHandle) {
-    return mImpl->exportColorBuffer(colorBufferHandle);
+std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(
+    HandleType colorBufferHandle, bool forVirtioBlob) {
+    return mImpl->exportColorBuffer(colorBufferHandle, forVirtioBlob);
 }
 
 std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHandle) {

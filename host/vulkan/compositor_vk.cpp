@@ -17,6 +17,7 @@
 #include <string.h>
 #include <vulkan/vk_enum_string_helper.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <glm/gtc/matrix_transform.hpp>
 #include <optional>
@@ -185,6 +186,9 @@ CompositorVk::CompositorVk(const VulkanDispatch& vk, VkDevice vkDevice,
       m_renderTargetCache(k_renderTargetCacheSize) {}
 
 CompositorVk::~CompositorVk() {
+#ifdef _WIN32
+    flushCompositionLogOmissions();
+#endif
     {
         gfxstream::base::AutoLock lock(*m_vkQueueLock);
         VK_CHECK(m_vk.vkQueueWaitIdle(m_vkQueue));
@@ -1428,8 +1432,93 @@ CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
     return compose(compositionRequestVk);
 }
 
+#ifdef _WIN32
+void CompositorVk::flushCompositionLogOmissions() {
+    if (m_compositionLogOmitted) {
+        GFXSTREAM_WARNING("Host Vulkan composer omitted %" PRIu64 " diagnostic lines",
+                          m_compositionLogOmitted);
+        m_compositionLogOmitted = 0;
+    }
+}
+
+void CompositorVk::logCompositionChange(const CompositionRequestVk& request) {
+    // All composition requests run on the post worker. No extra lock or GPU query.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_compositionLogWindow >= std::chrono::minutes(1)) {
+        flushCompositionLogOmissions();
+        m_compositionLogWindow = now;
+        m_compositionLogLines = 0;
+        m_loggedCompositions.clear();
+    }
+
+    // Only the input layer arrangement defines a change. The rotating output
+    // buffers are logged with a sample, but don't trigger another sample.
+    m_compositionLogKey.clear();
+    for (const auto& layer : request.layers) {
+        const auto* image = layer.source;
+        m_compositionLogKey.emplace_back(layer.props.composeMode, image ? image->id : 0,
+                                         image ? image->image : VK_NULL_HANDLE);
+    }
+    if (m_haveObservedComposition && m_compositionLogKey == m_lastObservedComposition) {
+        return;
+    }
+    m_haveObservedComposition = true;
+    // Exchange the vector storage so steady-state frames don't allocate.
+    m_lastObservedComposition.swap(m_compositionLogKey);
+    // Guests can rotate between the same two or three buffers each frame.
+    // Remember emitted arrangements within this minute; the line budget
+    // also bounds the memory used by this list.
+    if (std::find(m_loggedCompositions.begin(), m_loggedCompositions.end(),
+                  m_lastObservedComposition) != m_loggedCompositions.end()) {
+        return;
+    }
+
+    // Keep an entire changed composition together or count it as omitted.
+    constexpr size_t kMaxLinesPerMinute = 120;
+    const size_t lines = request.layers.size() + 2;
+    // Keep boot animations from spending the whole minute's budget at once.
+    if (now < m_nextCompositionLogSample || lines > kMaxLinesPerMinute - m_compositionLogLines) {
+        m_compositionLogOmitted += lines;
+        return;
+    }
+    m_compositionLogLines += lines;
+    m_nextCompositionLogSample = now + std::chrono::seconds(1);
+    m_loggedCompositions.push_back(m_lastObservedComposition);
+
+    auto logImage = [](const char* role, size_t index, int32_t mode,
+                       const ColorBufferVkImageInfo* image) {
+        if (!image) {
+            GFXSTREAM_WARNING("Host Vulkan composer %s=%zu mode=%d image=none",
+                              role, index, mode);
+            return;
+        }
+        const auto& ci = image->imageCreateInfoShallow;
+        const char* imported = image->importHandleType
+            ? "VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT" : "none";
+        const char* exported = image->exportHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32
+            ? "STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32" : "none";
+        GFXSTREAM_WARNING(
+            "Host Vulkan composer %s=%zu mode=%d buffer=%u source=%s format=%s size=%ux%u "
+            "tiling=%s usage=0x%x flags=0x%x import_handle=%s export_handle=%s drm_modifier=%s",
+            role, index, mode, image->id, image->fromVirtioBlob ? "virtio-blob" : "other",
+            string_VkFormat(ci.format), ci.extent.width, ci.extent.height,
+            string_VkImageTiling(ci.tiling), ci.usage, ci.flags, imported, exported,
+            ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? "yes" : "no");
+    };
+    GFXSTREAM_WARNING("Host Vulkan composer changed layers=%zu", request.layers.size());
+    for (size_t i = 0; i < request.layers.size(); ++i) {
+        const auto& layer = request.layers[i];
+        logImage("layer", i, layer.props.composeMode, layer.source);
+    }
+    logImage("output", 0, -1, request.target);
+}
+#endif
+
 CompositorVk::CompositionFinishedWaitable CompositorVk::compose(
     const CompositionRequestVk& compositionRequest) {
+#ifdef _WIN32
+    logCompositionChange(compositionRequest);
+#endif
     static uint32_t sCompositionNumber = 0;
     const uint32_t thisCompositionNumber = sCompositionNumber++;
 

@@ -444,7 +444,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
                                      size_t bytesSize);
     bool invalidateColorBufferForVk(HandleType colorBufferHandle);
 
-    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
+    std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle,
+                                                         bool forVirtioBlob = false);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
 
     bool hasEmulationGl() const;

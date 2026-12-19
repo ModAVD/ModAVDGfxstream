@@ -394,6 +394,7 @@ class VkEmulation {
 
         bool glExported = false;
         bool externalMemoryCompatible = false;
+        bool fromVirtioBlob = false;
 
         VulkanMode vulkanMode = VulkanMode::Default;
     };
@@ -443,6 +444,7 @@ class VkEmulation {
         bool linearTiling = false;
         bool dedicatedAllocation = false;
     };
+    void markColorBufferFromVirtioBlob(uint32_t colorBufferHandle);
     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
 
     bool setColorBufferVulkanMode(uint32_t colorBufferHandle, uint32_t vulkanMode);

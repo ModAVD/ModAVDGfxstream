@@ -15,6 +15,8 @@
 #ifndef COMPOSITOR_VK_H
 #define COMPOSITOR_VK_H
 
+#include <chrono>
+#include <tuple>
 #include <array>
 #include <deque>
 #include <future>
@@ -391,6 +393,20 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
     };
     void buildCompositionVk(const CompositionRequestVk& compositionRequest,
                             CompositionVk* compositionVk);
+#ifdef _WIN32
+    void logCompositionChange(const CompositionRequestVk& request);
+    void flushCompositionLogOmissions();
+    using CompositionBuffer = std::tuple<int32_t, uint32_t, VkImage>;
+    using CompositionKey = std::vector<CompositionBuffer>;
+    bool m_haveObservedComposition = false;
+    CompositionKey m_lastObservedComposition;
+    CompositionKey m_compositionLogKey;
+    std::vector<CompositionKey> m_loggedCompositions;
+    std::chrono::steady_clock::time_point m_compositionLogWindow;
+    std::chrono::steady_clock::time_point m_nextCompositionLogSample;
+    size_t m_compositionLogLines = 0;
+    uint64_t m_compositionLogOmitted = 0;
+#endif
 
     void updateDescriptorSetsIfChanged(const FrameDescriptorSetsContents& contents,
                                        PerFrameResources* frameResources);

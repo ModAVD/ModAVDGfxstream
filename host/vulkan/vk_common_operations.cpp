@@ -665,7 +665,7 @@ static std::string decodeDriverVersion(uint32_t vendorId, uint32_t driverVersion
             result << high << '.' << low;
             break;
         }
-        case 0x002:  // amd
+        case 0x1002:  // AMD uses the Vulkan major/minor/patch layout.
         default: {
             uint32_t major = VK_API_VERSION_MAJOR(driverVersion);
             uint32_t minor = VK_API_VERSION_MINOR(driverVersion);
@@ -1342,6 +1342,19 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
     emulation->mPhysicalDevice = physicalDevices[selectedGpuIndex];
     emulation->mPhysicalDeviceIndex = selectedGpuIndex;
     emulation->mDeviceInfo = deviceInfos[selectedGpuIndex];
+#ifdef _WIN32
+    for (size_t i = 0; i < deviceInfos.size(); ++i) {
+        const auto& props = deviceInfos[i].physdevProps;
+        GFXSTREAM_WARNING(
+            "Host Vulkan GPU index=%zu selected=%s name=\"%s\" vendorID=0x%04x deviceID=0x%04x "
+            "driverVersion=%s driverVersionRaw=0x%08x apiVersion=%u.%u.%u",
+            i, i == static_cast<size_t>(selectedGpuIndex) ? "yes" : "no", props.deviceName,
+            props.vendorID, props.deviceID,
+            decodeDriverVersion(props.vendorID, props.driverVersion).c_str(), props.driverVersion,
+            VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+            VK_API_VERSION_PATCH(props.apiVersion));
+    }
+#endif
     // Postcondition: emulation has valid device support info
 
     // Collect image support info of the selected device
@@ -3474,6 +3487,13 @@ bool VkEmulation::createVkColorBuffer(uint32_t width, uint32_t height, Gfxstream
 
     return createVkColorBufferLocked(width, height, format,
                                      colorBufferHandle, vulkanOnly, memoryProperty, mipLevels);
+}
+
+void VkEmulation::markColorBufferFromVirtioBlob(uint32_t colorBufferHandle) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (auto* info = gfxstream::base::find(mColorBuffers, colorBufferHandle)) {
+        info->fromVirtioBlob = true;
+    }
 }
 
 std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBufferMemory(
@@ -5880,6 +5900,13 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
     compositorInfo->imageView = colorBufferInfo->imageView;
     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
     compositorInfo->imageFormat = colorBufferInfo->format;
+#ifdef _WIN32
+    compositorInfo->fromVirtioBlob = colorBufferInfo->fromVirtioBlob;
+    const auto& memory = colorBufferInfo->memory;
+    compositorInfo->importHandleType = memory.hostAllocationPtr
+        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : 0;
+    compositorInfo->exportHandleType = memory.handleInfo ? memory.handleInfo->streamHandleType : 0;
+#endif
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
     if (colorBufferIsTarget && mDisplayVk) {

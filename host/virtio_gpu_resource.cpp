@@ -240,7 +240,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         if (resourceType == VirtioGpuResourceType::BUFFER) {
             descriptorInfoOpt = FrameBuffer::getFB()->exportBuffer(resourceId);
         } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
+            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId, /*forVirtioBlob=*/true);
         } else {
             GFXSTREAM_ERROR("failed to create blob resource: unhandled type.");
             return std::nullopt;

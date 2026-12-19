@@ -49,6 +49,11 @@ struct ColorBufferVkImageInfo {
     VkImageView imageView = VK_NULL_HANDLE;
     VkImageCreateInfo imageCreateInfoShallow = {};
     GfxstreamFormat imageFormat = GfxstreamFormat::UNKNOWN;
+#ifdef _WIN32
+    bool fromVirtioBlob = false;
+    VkExternalMemoryHandleTypeFlags importHandleType = 0;
+    uint32_t exportHandleType = 0;
+#endif
     VkImageLayout preBorrowLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t preBorrowQueueFamilyIndex = 0;
     VkImageLayout postBorrowLayout = VK_IMAGE_LAYOUT_UNDEFINED;
