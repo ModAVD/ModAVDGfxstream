@@ -32,9 +32,9 @@ namespace vk {
 // Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup, VkEmulation::initFeatures):
 enum class AstcBc3Mode {
     // 0, or unset: keep the original RGBA8 path.
-    Off,
+    Off = 0,
     // 2, opt-in: transcode only eligible ordinary 2D color textures.
-    ColorOnly,
+    ColorOnly = 2,
 };
 
 // The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.

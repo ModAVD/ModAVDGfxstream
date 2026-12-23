@@ -193,6 +193,15 @@ TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
 AstcBc3Stats::Clock::time_point fakeStatsTime;
 AstcBc3Stats::Clock::time_point fakeStatsNow() { return fakeStatsTime; }
 
+TEST(AstcBc3Stats, SummaryUsesExternalModeNumbers) {
+    AstcBc3Stats stats;
+    auto off = stats.summaryLine(AstcBc3Mode::Off, "fixed");
+    auto colorOnly = stats.summaryLine(AstcBc3Mode::ColorOnly, "fixed");
+    EXPECT_NE(off.find("astc-bc3 mode=0 "), std::string::npos);
+    EXPECT_NE(colorOnly.find("astc-bc3 mode=2 "), std::string::npos);
+    EXPECT_EQ(colorOnly.find("astc-bc3 mode=1 "), std::string::npos);
+}
+
 TEST(AstcBc3Stats, DiagnosticsTrackLiveImagesAndLimitSummaries) {
     fakeStatsTime = AstcBc3Stats::Clock::time_point{};
     AstcBc3Stats s(fakeStatsNow);
