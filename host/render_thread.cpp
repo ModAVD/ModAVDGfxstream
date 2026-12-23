@@ -325,6 +325,11 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
 
 void RenderThread::waitForFinished() {
     mDecodersShouldStop.store(true, std::memory_order_relaxed);
+    // The caller may be the VMM's main loop, so this must not depend on a guest process
+    // that was killed in the middle of a transfer.
+    if (mRingStream) {
+        mRingStream->requestExit();
+    }
     AutoLock lock(mLock);
     while (!mFinished.load(std::memory_order_relaxed)) {
         mFinishedSignal.wait(&lock);

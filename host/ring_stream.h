@@ -57,6 +57,15 @@ class RingStream final : public IOStream {
 
     void reloadRingConfig();
 
+    // Tells the reading thread that the consumer is being destroyed, so that it
+    // stops waiting for the guest. onUnavailableRead() also reports the exit, but
+    // the waits that spin on state only the guest can change never call it.
+    // Bytes that are already in the rings are still read first, unless the reader
+    // sleeps in onUnavailableRead(), which reports the exit before a pending
+    // wakeup. Can be called from any thread while the stream is alive, and cannot
+    // be undone.
+    void requestExit() { mExitRequested.store(true, std::memory_order_release); }
+
   protected:
     virtual void* allocBuffer(size_t minSize) override final;
     virtual int commitBuffer(size_t size) override final;
@@ -98,6 +107,9 @@ class RingStream final : public IOStream {
     size_t mTotalRecv = 0;
     bool mBenchmarkEnabled = false;
     std::atomic<bool> mShouldExit{false};
+    // Set by requestExit(). Separate from mShouldExit, which ends readRaw()
+    // without another look at the rings.
+    std::atomic<bool> mExitRequested{false};
     std::atomic<bool> mAbortedReadForSnapshot{false};
     mutable std::mutex mSnapshotStateMutex;
     bool mShouldExitForSnapshot = false;

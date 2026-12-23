@@ -52,6 +52,8 @@ class RenderThread : public gfxstream::base::Thread {
 
     // Returns true iff the thread has finished.
     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
+    // Asks the thread to stop (the decoders and the RingStream reader) and blocks until it
+    // has finished. The thread cannot be used again afterwards.
     void waitForFinished();
 
     void pausePreSnapshot();

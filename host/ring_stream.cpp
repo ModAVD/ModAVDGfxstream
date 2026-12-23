@@ -233,7 +233,8 @@ int RingStream::commitBuffer(size_t size) {
 
         // Check if the guest process crashed.
         if (!avail) {
-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
+            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
+                mExitRequested.load(std::memory_order_acquire)) {
                 return sent;
             } else {
                 ring_buffer_yield();
@@ -306,6 +307,31 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     };
     const auto activeState = mAwakeSpinUs ? ASG_HOST_STATE_RENDERING : ASG_HOST_STATE_CAN_CONSUME;
 
+    // Called where this pass would wait or start over without having read anything.
+    // Leaves like a kExit from onUnavailableRead() once requestExit() was called,
+    // unless the rings changed after this pass looked at them: what the guest wrote
+    // before the request must still be read.
+    auto takeExitRequest = [&]() {
+        if (!mExitRequested.load(std::memory_order_acquire)) return false;
+        if (ring_buffer_available_read(mContext.to_host, nullptr) != ringAvailable ||
+            ring_buffer_available_read(mContext.to_host_large_xfer.ring,
+                                       &mContext.to_host_large_xfer.view) !=
+                ringLargeXferAvailable) {
+            return false;
+        }
+        const uint32_t transferSize =
+            __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE);
+        if (transferSize || ringAvailable || ringLargeXferAvailable) {
+            GFXSTREAM_WARNING(
+                "ASG consumer destroyed during a transfer: %u bytes never arrived, "
+                "%u + %u bytes unreadable.",
+                transferSize, ringAvailable, ringLargeXferAvailable);
+        }
+        publishState(ASG_HOST_STATE_EXIT);
+        mShouldExit.store(true, std::memory_order_release);
+        return true;
+    };
+
     if (!mAwakeSpinUs || !mShouldExit.load(std::memory_order_acquire)) publishState(activeState);
 
     while (count < wanted) {
@@ -376,6 +402,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             }
         } else {
             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
+                // If the guest process was killed, the rest never arrives.
+                if (takeExitRequest()) {
+                    return nullptr;
+                }
                 continue;
             }
 
@@ -407,7 +437,9 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 spins = 0;
             }
 
-            if (mShouldExit.load(std::memory_order_acquire)) {
+            // The recheck below counts the transfer_size of a killed guest as data, so
+            // the awake reader may never get to onUnavailableRead().
+            if (mShouldExit.load(std::memory_order_acquire) || takeExitRequest()) {
                 mAbortedReadForSnapshot.store(false, std::memory_order_release);
                 return nullptr;
             }
@@ -475,6 +507,13 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 }
             }
             continue;
+        }
+
+        // Only the two reading branches get here. What they cannot read (a rejected type 1
+        // transfer, an unknown mode, large transfer bytes without a transfer_size) stays in
+        // the ring, and the next pass would find it again.
+        if (count == 0 && mReadBufferLeft == 0 && takeExitRequest()) {
+            return nullptr;
         }
     }
 

@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -167,6 +168,194 @@ TEST(RingStreamAwakeTest, ZeroSelectsOriginalWaitAndStateTransition) {
     // Preserve the unmodified reader's last stored value in this control case.
     EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_CAN_CONSUME);
 }
+
+// One ASG context whose guest can disappear at any point, and the thread that works on its
+// RingStream. That thread shares ownership, so a test can leave it behind if it never finishes.
+struct ExitTestContext {
+    explicit ExitTestContext(uint32_t awakeSpinUs) {
+        auto info =
+            MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize, kTestSmallFlushInterval);
+        // Same order as AddressSpaceGraphicsContext::onUnavailableRead().
+        info.callbacks.onUnavailableRead = [this] {
+            std::unique_lock<std::mutex> lock(mutex);
+            asleep = true;
+            cv.notify_all();
+            cv.wait(lock, [this] { return exiting || wakeupRequested; });
+            asleep = false;
+            if (exiting) return AsgOnUnavailableReadStatus::kExit;
+            wakeupRequested = false;
+            cv.notify_all();
+            return AsgOnUnavailableReadStatus::kContinue;
+        };
+        stream = std::make_unique<RingStream>(info, 4096, awakeSpinUs);
+        guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
+    }
+
+    std::vector<char> ring = std::vector<char>(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> aux = std::vector<char>(kTestSmallAuxBufSize, 0);
+    std::unique_ptr<RingStream> stream;
+    struct asg_context guest = {};
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool asleep = false;
+    bool wakeupRequested = false;
+    bool exiting = false;
+    bool finished = false;
+    std::vector<uint8_t> received;
+};
+
+// The parameter is the awake spin of the reader, 0 for the original wait.
+class RingStreamExitTest : public ::testing::TestWithParam<uint32_t> {
+  protected:
+    void TearDown() override {
+        std::unique_lock<std::mutex> lock(mContext->mutex);
+        const bool finished = mContext->finished;
+        lock.unlock();
+        if (finished) {
+            mThread.join();
+        } else {
+            mThread.detach();
+        }
+    }
+
+    void run(std::function<void(ExitTestContext&)> body) {
+        mThread = std::thread([context = mContext, body = std::move(body)] {
+            body(*context);
+            std::lock_guard<std::mutex> lock(context->mutex);
+            context->finished = true;
+            context->cv.notify_all();
+        });
+    }
+
+    // Reads until the stream ends, like RenderThread::main().
+    void startReader() {
+        run([](ExitTestContext& c) {
+            uint8_t buf[512];
+            while (const size_t size = c.stream->read(buf, sizeof(buf))) {
+                std::lock_guard<std::mutex> lock(c.mutex);
+                c.received.insert(c.received.end(), buf, buf + size);
+                c.cv.notify_all();
+            }
+        });
+    }
+
+    bool waitUntil(std::function<bool(const ExitTestContext&)> condition) {
+        std::unique_lock<std::mutex> lock(mContext->mutex);
+        return mContext->cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&] { return condition(*mContext); });
+    }
+
+    void beginLargeTransfer(uint32_t size) {
+        auto* config = mContext->guest.ring_config;
+        __atomic_store_n(&config->transfer_size, size, __ATOMIC_RELEASE);
+        __atomic_store_n(&config->transfer_mode, 3u, __ATOMIC_RELEASE);
+    }
+
+    void writeLargeTransfer(const uint8_t* data, uint32_t size) {
+        auto& large = mContext->guest.to_host_large_xfer;
+        ASSERT_EQ(ring_buffer_view_write(large.ring, &large.view, data, size, 1), 1);
+    }
+
+    void writeType1Transfer(uint32_t offset, uint32_t size) {
+        const struct asg_type1_xfer xfer = {offset, size};
+        ASSERT_EQ(ring_buffer_write(mContext->guest.to_host, &xfer, sizeof(xfer), 1), 1);
+    }
+
+    // What ~AddressSpaceGraphicsContext() and then RenderThread::waitForFinished() do before
+    // they block until the thread is done.
+    void requestExit() {
+        {
+            std::lock_guard<std::mutex> lock(mContext->mutex);
+            mContext->exiting = true;
+            mContext->cv.notify_all();
+        }
+        mContext->stream->requestExit();
+    }
+
+    void expectFinished() {
+        EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return c.finished; }))
+            << "still waiting for the guest";
+    }
+
+    static std::vector<uint8_t> makePattern(size_t size) {
+        std::vector<uint8_t> data(size);
+        for (size_t i = 0; i < size; ++i) data[i] = static_cast<uint8_t>(i % 251);
+        return data;
+    }
+
+    const std::shared_ptr<ExitTestContext> mContext = std::make_shared<ExitTestContext>(GetParam());
+
+  private:
+    std::thread mThread;
+};
+
+TEST_P(RingStreamExitTest, GuestKilledDuringLargeTransfer) {
+    const auto data = makePattern(1024);
+    beginLargeTransfer(2 * data.size());
+    writeLargeTransfer(data.data(), data.size());
+    startReader();
+    EXPECT_TRUE(waitUntil([&](const ExitTestContext& c) { return c.received == data; }));
+
+    requestExit();
+    expectFinished();
+}
+
+TEST_P(RingStreamExitTest, GuestKilledBeforeFirstLargeTransferBytes) {
+    startReader();
+    EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return c.asleep; }));
+    beginLargeTransfer(1024);
+    {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        mContext->wakeupRequested = true;
+        mContext->cv.notify_all();
+    }
+    // The reader is past its wait for the rest of a large transfer in this read. The awake
+    // reader now takes transfer_size for data each time it is about to sleep.
+    EXPECT_TRUE(waitUntil([](const ExitTestContext& c) { return !c.wakeupRequested; }));
+
+    requestExit();
+    expectFinished();
+}
+
+TEST_P(RingStreamExitTest, RejectedTransferStaysInRing) {
+    writeType1Transfer(kTestSmallAuxBufSize, 8);
+    startReader();
+
+    requestExit();
+    expectFinished();
+    EXPECT_EQ(__atomic_load_n(&mContext->guest.ring_config->in_error, __ATOMIC_ACQUIRE), 1u);
+}
+
+TEST_P(RingStreamExitTest, GuestKilledBeforeReadingReply) {
+    run([](ExitTestContext& c) {
+        const std::vector<uint8_t> reply(2 * kTestSmallAuxBufSize, 0x5A);
+        c.stream->writeFully(reply.data(), reply.size());
+    });
+
+    requestExit();
+    expectFinished();
+}
+
+TEST_P(RingStreamExitTest, QueuedDataIsReadBeforeExit) {
+    // Both rings use the auxiliary buffer: large transfer first, type 1 transfers behind it.
+    const auto data = makePattern(3 * 512);
+    std::memcpy(mContext->aux.data() + 2048, data.data(), 1024);
+    writeType1Transfer(2048, 512);
+    writeType1Transfer(2048 + 512, 512);
+    __atomic_store_n(&mContext->guest.ring_config->transfer_size, 512u, __ATOMIC_RELEASE);
+    writeLargeTransfer(data.data() + 1024, 512);
+
+    requestExit();
+    startReader();
+    expectFinished();
+    std::lock_guard<std::mutex> lock(mContext->mutex);
+    EXPECT_EQ(mContext->received, data);
+}
+
+INSTANTIATE_TEST_SUITE_P(AwakeSpinUs, RingStreamExitTest,
+                         ::testing::Values(0u, kAsgAwakeSpinUsDefault),
+                         ::testing::PrintToStringParamName());
 
 void WriteSyntheticRingStreamSnapshot(MemStream* stream, uint32_t ioBufSize, uint32_t ioFree,
                                       bool haveBuf, const std::vector<char>& writeBuf,
