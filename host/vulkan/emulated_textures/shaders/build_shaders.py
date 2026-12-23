@@ -59,8 +59,11 @@ def main():
             continue
         default_dimensions = (2,) if name == "astc_to_bc3" else (1, 2, 3)
         for dim in dict.fromkeys(args.dimension or default_dimensions):
-            cmd = [glslc, f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num",
-                   f"{name}.comp", "-o", str(output_dir / f"{prefix}_{dim}D.inl")]
+            cmd = [glslc, f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num"]
+            if dim == 2 and name in ("etc2_rgb8", "etc2_rgba8"):
+                # Optimize only the two measured 2D ETC2 shaders (ModAVD/ModAVD#705).
+                cmd.append("-O")
+            cmd += [f"{name}.comp", "-o", str(output_dir / f"{prefix}_{dim}D.inl")]
             print(subprocess.list2cmdline(cmd), flush=True)
             subprocess.run(cmd, cwd=source_dir, check=True)
 
