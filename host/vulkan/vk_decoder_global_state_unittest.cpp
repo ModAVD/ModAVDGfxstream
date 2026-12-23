@@ -38,6 +38,7 @@
 #include "gfxstream/testing/TestUtils.h"
 #include "goldfish_vk_marshaling.h"
 #include "render_thread_info_vk.h"
+#include "vk_android_native_buffer_operations.h"
 #include "vk_common_operations.h"
 #include "vk_reconstruction.h"
 #include "vk_snapshot_handles.h"
@@ -1841,6 +1842,116 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     EXPECT_EQ(4, sFormatProps2Calls);
     EXPECT_EQ(modifiers[1], sObservedDrmModifier);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
+}
+
+class VkDecoderGlobalStateNativeBufferTest : public VkDecoderGlobalStateTest {
+   protected:
+    void createColorBufferAndHookDevice(bool guestVulkanOnly) {
+        mVkEmu->initFeatures({
+            .guestVulkanOnly = guestVulkanOnly,
+            .enableProtectedMemoryEmulation = false,
+        });
+        createInstanceAndDevice();
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(kWidth, kHeight, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                kColorBufferHandle, /*vulkanOnly=*/true,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                /*mipLevels=*/1));
+
+        mDeviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(mDeviceVk, nullptr);
+        sMapMemoryCalls = 0;
+        sUnmapMemoryCalls = 0;
+        sRealMapMemory = mDeviceVk->vkMapMemory;
+        sRealUnmapMemory = mDeviceVk->vkUnmapMemory;
+        mDeviceVk->vkMapMemory = [](VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+                                    VkDeviceSize size, VkMemoryMapFlags flags,
+                                    void** ppData) -> VkResult {
+            ++sMapMemoryCalls;
+            return sRealMapMemory(device, memory, offset, size, flags, ppData);
+        };
+        mDeviceVk->vkUnmapMemory = [](VkDevice device, VkDeviceMemory memory) {
+            ++sUnmapMemoryCalls;
+            sRealUnmapMemory(device, memory);
+        };
+    }
+
+    void TearDown() override {
+        if (mDeviceVk != nullptr) {
+            mDeviceVk->vkMapMemory = sRealMapMemory;
+            mDeviceVk->vkUnmapMemory = sRealUnmapMemory;
+            mDeviceVk = nullptr;
+            mVkEmu->teardownVkColorBuffer(kColorBufferHandle);
+        }
+        VkDecoderGlobalStateTest::TearDown();
+    }
+
+    std::unique_ptr<AndroidNativeBufferInfo> createSwapchainImage() {
+        VkPhysicalDeviceMemoryProperties memoryProperties = {};
+        dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance))
+            ->vkGetPhysicalDeviceMemoryProperties(
+                unbox_VkPhysicalDevice(Boxed<VkPhysicalDevice>(mBoxedPhysDev)), &memoryProperties);
+
+        const uint32_t colorBufferHandle = kColorBufferHandle;
+        const VkNativeBufferANDROID nativeBuffer = {
+            .sType = VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID,
+            .handle = reinterpret_cast<decltype(VkNativeBufferANDROID::handle)>(&colorBufferHandle),
+            .stride = static_cast<int>(kWidth),
+        };
+        const VkImageCreateInfo imageCi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &nativeBuffer,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {kWidth, kHeight, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        return AndroidNativeBufferInfo::create(
+            mVkEmu.get(), mDeviceVk, unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice)), mPool, &imageCi,
+            &nativeBuffer, nullptr, &memoryProperties, DebugUtilsHelper::withUtilsDisabled());
+    }
+
+    static constexpr uint32_t kWidth = 64;
+    static constexpr uint32_t kHeight = 64;
+    static constexpr uint32_t kColorBufferHandle = 1;
+
+    static inline PFN_vkMapMemory sRealMapMemory = nullptr;
+    static inline PFN_vkUnmapMemory sRealUnmapMemory = nullptr;
+    static inline int sMapMemoryCalls = 0;
+    static inline int sUnmapMemoryCalls = 0;
+
+    VulkanDispatch* mDeviceVk = nullptr;
+};
+
+TEST_F(VkDecoderGlobalStateNativeBufferTest, NativePresentationDoesNotKeepStagingMemory) {
+    ASSERT_NO_FATAL_FAILURE(createColorBufferAndHookDevice(/*guestVulkanOnly=*/true));
+
+    std::unique_ptr<AndroidNativeBufferInfo> image = createSwapchainImage();
+    ASSERT_NE(image, nullptr);
+    if (!image->isUsingNativeImage()) {
+        GTEST_SKIP() << "Host driver can not import the ColorBuffer memory.";
+    }
+    EXPECT_EQ(0, sMapMemoryCalls);
+
+    image.reset();
+    EXPECT_EQ(0, sUnmapMemoryCalls);
+}
+
+TEST_F(VkDecoderGlobalStateNativeBufferTest, CpuReadbackPresentationKeepsStagingMemory) {
+    ASSERT_NO_FATAL_FAILURE(createColorBufferAndHookDevice(/*guestVulkanOnly=*/false));
+
+    std::unique_ptr<AndroidNativeBufferInfo> image = createSwapchainImage();
+    ASSERT_NE(image, nullptr);
+    ASSERT_FALSE(image->isUsingNativeImage());
+    EXPECT_EQ(1, sMapMemoryCalls);
+
+    image.reset();
+    EXPECT_EQ(1, sUnmapMemoryCalls);
 }
 
 class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
