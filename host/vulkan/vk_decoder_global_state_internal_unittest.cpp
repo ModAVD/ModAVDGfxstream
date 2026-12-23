@@ -356,6 +356,18 @@ struct VkDecoderGlobalStateInternalTestPeer {
         }
     }
 
+    void setupColorBufferImageForTest(VkDevice unboxedDevice, VkCommandBuffer unboxedCmdBuf,
+                                      VkImage unboxedImage, HandleType colorBuffer) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        impl.mDeviceInfo[unboxedDevice];
+        ImageInfo& imgInfo = impl.mImageInfo[unboxedImage];
+        imgInfo.device = unboxedDevice;
+        imgInfo.boundColorBuffer = colorBuffer;
+        CommandBufferInfo& cmdInfo = impl.mCommandBufferInfo[unboxedCmdBuf];
+        cmdInfo.reset();
+        cmdInfo.device = unboxedDevice;
+    }
+
     void cmdPipelineBarrierForTest(Boxed<VkCommandBuffer> boxedCmdBuf,
                                    VkImageMemoryBarrier* barrier) {
         gfxstream::base::BumpPool pool;
@@ -1511,6 +1523,99 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
             EXPECT_FALSE(peer.isImageMarkedRenderedInCmdBuffer(unboxedCmdBuf, optimalImage));
         }
     }
+}
+
+TEST(VkDecoderGlobalStateColorBufferReleaseTest, TracksLayoutOfReleasedColorBuffers) {
+    VkDecoderGlobalStateInternalTestPeer peer;
+    peer.setGuestVulkanOnly(true);
+
+    VulkanDispatch vk = {};
+    vk.vkCmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                 VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+                                 const VkBufferMemoryBarrier*, uint32_t,
+                                 const VkImageMemoryBarrier*) {};
+    vk.vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo*) {};
+
+    vk.vkCmdCopyImage = [](VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
+                           uint32_t, const VkImageCopy*) {};
+
+    constexpr HandleType kColorBuffer = 7;
+    constexpr HandleType kShadowedColorBuffer = 8;
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xf101'0000ULL);
+    VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xf102'0000ULL);
+    const VkImage plainImage = reinterpret_cast<VkImage>(0xf103'0000ULL);
+    const VkImage shadowedImage = reinterpret_cast<VkImage>(0xf104'0000ULL);
+    VkImage linearImage = reinterpret_cast<VkImage>(0xf105'0000ULL);
+    VkDeviceMemory linearMem = reinterpret_cast<VkDeviceMemory>(0xf106'0000ULL);
+    VkDeviceMemory optimalMem = reinterpret_cast<VkDeviceMemory>(0xf107'0000ULL);
+    VkImage image = plainImage;
+    Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, &vk);
+    peer.setupColorBufferImageForTest(unboxedDevice, unboxedCmdBuf, image, kColorBuffer);
+
+    auto transfer = [&](bool useSync2, VkImageLayout layout, uint32_t from, uint32_t to) {
+        if (useSync2) {
+            VkImageMemoryBarrier2 barrier2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .oldLayout = layout,
+                .newLayout = layout,
+                .srcQueueFamilyIndex = from,
+                .dstQueueFamilyIndex = to,
+                .image = image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            peer.cmdPipelineBarrier2ForTest(boxedCmdBuf, &barrier2);
+        } else {
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = layout,
+                .newLayout = layout,
+                .srcQueueFamilyIndex = from,
+                .dstQueueFamilyIndex = to,
+                .image = image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            peer.cmdPipelineBarrierForTest(boxedCmdBuf, &barrier);
+        }
+    };
+
+    for (const bool useSync2 : {false, true}) {
+        SCOPED_TRACE(useSync2 ? "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier");
+        // Android releases to VK_QUEUE_FAMILY_FOREIGN_EXT, which the host maps to EXTERNAL.
+        for (const uint32_t outside : {VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT}) {
+            transfer(useSync2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, outside);
+            EXPECT_THAT(peer.commandBufferInfo(unboxedCmdBuf).cbExternalLayouts,
+                        ::testing::ElementsAre(::testing::Pair(
+                            kColorBuffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)));
+
+            // Taken back, it is the guest's again until the next release.
+            transfer(useSync2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, outside, 0);
+            EXPECT_TRUE(peer.commandBufferInfo(unboxedCmdBuf).cbExternalLayouts.empty());
+
+            transfer(useSync2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, outside);
+            CommandBufferInfo info = peer.commandBufferInfo(unboxedCmdBuf);
+            EXPECT_THAT(info.cbExternalLayouts,
+                        ::testing::ElementsAre(::testing::Pair(
+                            kColorBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)));
+            info.reset();
+            EXPECT_TRUE(info.cbExternalLayouts.empty());
+        }
+
+        // The copy on release leaves the memory of a shadowed image in GENERAL.
+        peer.setupShadowImageBarrierScenarioForTest(
+            unboxedDevice, unboxedCmdBuf, shadowedImage, linearImage, linearMem, optimalMem,
+            /*markRenderedInCmdBuffer=*/true);
+        peer.setupColorBufferImageForTest(unboxedDevice, unboxedCmdBuf, shadowedImage,
+                                          kShadowedColorBuffer);
+        image = shadowedImage;
+        transfer(useSync2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_QUEUE_FAMILY_EXTERNAL);
+        EXPECT_THAT(peer.commandBufferInfo(unboxedCmdBuf).cbExternalLayouts,
+                    ::testing::ElementsAre(
+                        ::testing::Pair(kShadowedColorBuffer, VK_IMAGE_LAYOUT_GENERAL)));
+        image = plainImage;
+        peer.setupColorBufferImageForTest(unboxedDevice, unboxedCmdBuf, plainImage, kColorBuffer);
+    }
+
+    delete_VkCommandBuffer(boxedCmdBuf);
 }
 
 TEST(VkDecoderGlobalStateMemoryMapRedactionTest, MapMemoryReturnsSentinelInsteadOfHostVa) {

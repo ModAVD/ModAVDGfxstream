@@ -34,6 +34,7 @@
 
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
+#include "gfxstream/host/GfxApiLogger.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/testing/TestUtils.h"
@@ -43,6 +44,7 @@
 #include "vk_android_native_buffer_operations.h"
 #include "vk_common_operations.h"
 #include "vk_decoder.h"
+#include "vk_decoder_context.h"
 #include "vk_reconstruction.h"
 #include "vk_snapshot_handles.h"
 #include "vk_utils.h"
@@ -1980,6 +1982,215 @@ TEST_F(VkDecoderGlobalStateNativeBufferTest, CpuReadbackPresentationKeepsStaging
 
     image.reset();
     EXPECT_EQ(1, sUnmapMemoryCalls);
+}
+
+// With GuestVulkanOnly the host composes what guest devices have drawn into ColorBuffers, without
+// GL in between.
+class VkDecoderGlobalStateGuestVulkanOnlyTest : public VkDecoderGlobalStateTest {
+   protected:
+    void SetUp() override {
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.GuestVulkanOnly.setEnabled(true);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+        mVkEmu->initFeatures({.guestVulkanOnly = true, .enableProtectedMemoryEmulation = false});
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+
+        createInstanceAndDevice();
+        const VkCommandPoolCreateInfo poolCi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = 0,
+        };
+        VkCommandPool boxedPool = VK_NULL_HANDLE;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateCommandPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                 mBoxedDevice, &poolCi, nullptr, &boxedPool));
+        const VkCommandBufferAllocateInfo allocInfo = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedPool)),
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkAllocateCommandBuffers(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      mBoxedDevice, &allocInfo, &mBoxedCmdBuf));
+    }
+
+    void TearDown() override {
+        for (const uint32_t handle : mColorBuffers) {
+            mVkEmu->teardownVkColorBuffer(handle);
+        }
+        VkDecoderGlobalStateTest::TearDown();
+    }
+
+    // Creates a ColorBuffer and returns the guest's own image of its memory.
+    VkImage createGuestImage(uint32_t colorBuffer) {
+        EXPECT_TRUE(mVkEmu->createVkColorBuffer(64, 64, GfxstreamFormat::R8G8B8A8_UNORM,
+                                                colorBuffer, /*vulkanOnly=*/true,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                /*mipLevels=*/1));
+        mColorBuffers.push_back(colorBuffer);
+        const auto info = mVkEmu->getColorBufferInfo(colorBuffer);
+        if (!info) {
+            ADD_FAILURE() << "No ColorBuffer " << colorBuffer;
+            return VK_NULL_HANDLE;
+        }
+        const VkExternalMemoryImageCreateInfo externalCi = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(
+                mVkEmu->getDefaultExternalMemoryHandleType()),
+        };
+        VkImageCreateInfo imageCi = info->imageCreateInfoShallow;
+        imageCi.pNext = &externalCi;
+        VkImage boxedImage = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                           &imageCi, nullptr, &boxedImage));
+        const VkImage image = unbox_VkImage(Boxed<VkImage>(boxedImage));
+
+        VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = image,
+        };
+        const VkImportColorBufferGOOGLE importInfo = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+            .pNext = info->memory.dedicatedAllocation ? &dedicatedInfo : nullptr,
+            .colorBuffer = colorBuffer,
+        };
+        const VkMemoryAllocateInfo memoryInfo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &importInfo,
+            .allocationSize = info->memory.size,
+            .memoryTypeIndex = 0,
+        };
+        VkDeviceMemory boxedMemory = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                              &memoryInfo, nullptr, &boxedMemory));
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkBindImageMemory(
+                      &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, image,
+                      unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMemory)), 0));
+        return image;
+    }
+
+    struct Transfer {
+        VkImage image;
+        VkImageLayout oldLayout;
+        VkImageLayout newLayout;
+        uint32_t from = VK_QUEUE_FAMILY_IGNORED;
+        uint32_t to = VK_QUEUE_FAMILY_IGNORED;
+    };
+
+    void record(const std::vector<Transfer>& transfers) {
+        const VkCommandBufferBeginInfo beginInfo = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkBeginCommandBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  mBoxedCmdBuf, &beginInfo, mContext));
+        for (const Transfer& transfer : transfers) {
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .oldLayout = transfer.oldLayout,
+                .newLayout = transfer.newLayout,
+                .srcQueueFamilyIndex = transfer.from,
+                .dstQueueFamilyIndex = transfer.to,
+                .image = transfer.image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            mState->on_vkCmdPipelineBarrier(&mPool, kInvalidSnapshotApiCallHandle, mBoxedCmdBuf,
+                                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                                            nullptr, 1, &barrier);
+        }
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEndCommandBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                            mBoxedCmdBuf, mContext));
+    }
+
+    void submit() {
+        const VkCommandBuffer cmdBuf = unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(mBoxedCmdBuf));
+        const VkSubmitInfo submitInfo = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmdBuf,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 1, &submitInfo, VK_NULL_HANDLE));
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueWaitIdle(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         mBoxedQueue));
+    }
+
+    gfxstream::host::GfxApiLogger mLogger;
+    VkDecoderContext mContext{.processName = "guest", .gfxApiLogger = &mLogger};
+    VkCommandBuffer mBoxedCmdBuf = VK_NULL_HANDLE;
+    std::vector<uint32_t> mColorBuffers;
+};
+
+TEST_F(VkDecoderGlobalStateGuestVulkanOnlyTest, HostTakesColorBufferAsTheGuestReleasedIt) {
+    if (!mVkEmu->supportsExternalMemoryImport()) {
+        GTEST_SKIP() << "The driver cannot import ColorBuffers";
+    }
+    constexpr uint32_t kColorBuffer = 31;
+    const VkImage image = createGuestImage(kColorBuffer);
+    ASSERT_FALSE(HasFailure());
+
+    ASSERT_NO_FATAL_FAILURE(record({
+        {image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         0, VK_QUEUE_FAMILY_EXTERNAL},
+    }));
+    // Recorded is not released.
+    EXPECT_EQ(mVkEmu->getColorBufferCurrentLayout(kColorBuffer), VK_IMAGE_LAYOUT_UNDEFINED);
+    ASSERT_NO_FATAL_FAILURE(submit());
+
+    const auto source =
+        mVkEmu->prepareColorBufferForComposition(kColorBuffer, /*colorBufferIsTarget=*/false);
+    ASSERT_NE(source, nullptr);
+    EXPECT_EQ(source->preBorrowLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(source->preBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+    EXPECT_EQ(source->postBorrowLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(source->postBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+
+    // A reader that acquires it and does not release it leaves the record alone.
+    ASSERT_NO_FATAL_FAILURE(record({
+        {image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_QUEUE_FAMILY_EXTERNAL, 0},
+    }));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    EXPECT_EQ(mVkEmu->getColorBufferCurrentLayout(kColorBuffer),
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+TEST_F(VkDecoderGlobalStateGuestVulkanOnlyTest, HostKnowsLayoutOfColorBufferThatIsNotReleased) {
+    if (!mVkEmu->supportsExternalMemoryImport()) {
+        GTEST_SKIP() << "The driver cannot import ColorBuffers";
+    }
+    constexpr uint32_t kColorBuffer = 32;
+    const VkImage image = createGuestImage(kColorBuffer);
+    ASSERT_FALSE(HasFailure());
+
+    ASSERT_NO_FATAL_FAILURE(record({
+        {image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+    }));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    EXPECT_EQ(mVkEmu->getColorBufferCurrentLayout(kColorBuffer),
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {

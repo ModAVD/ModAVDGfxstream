@@ -6078,6 +6078,12 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
         ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT : 0;
     compositorInfo->exportHandleType = memory.handleInfo ? memory.handleInfo->streamHandleType : 0;
 #endif
+    // A source is read, so its contents must survive the transition. The layout is unknown only
+    // if no barrier of the guest named the ColorBuffer. A transition from
+    // VK_IMAGE_LAYOUT_UNDEFINED may discard the contents, and has been seen to on AMD.
+    if (!colorBufferIsTarget && colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
     if (colorBufferIsTarget && mDisplayVk && mDisplayVk->hasBoundSurface()) {
@@ -6126,6 +6132,10 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
     compositorInfo->imageView = colorBufferInfo->imageView;
     compositorInfo->imageCreateInfoShallow = colorBufferInfo->imageCreateInfoShallow;
     compositorInfo->imageFormat = colorBufferInfo->format;
+    // Only read, as in prepareColorBufferForComposition().
+    if (colorBufferInfo->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        colorBufferInfo->currentLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     compositorInfo->preBorrowLayout = colorBufferInfo->currentLayout;
     compositorInfo->preBorrowQueueFamilyIndex = colorBufferInfo->currentQueueFamilyIndex;
 

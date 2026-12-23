@@ -8107,9 +8107,16 @@ class VkDecoderGlobalState::Impl {
         HandleType cb = imageInfo->boundColorBuffer.value();
         if (getIMBSrcQueueFamilyIndex(barrier) == VK_QUEUE_FAMILY_EXTERNAL) {
             cmdBufferInfo->acquiredColorBuffers.insert(cb);
+            cmdBufferInfo->cbExternalLayouts.erase(cb);
         }
         if (getIMBDstQueueFamilyIndex(barrier) == VK_QUEUE_FAMILY_EXTERNAL) {
             cmdBufferInfo->releasedColorBuffers.insert(cb);
+            // The ColorBuffer of a shadowed image is `linearImage`, which the copy on release
+            // leaves in VK_IMAGE_LAYOUT_GENERAL whatever the layout of `optimalImage`.
+            cmdBufferInfo->cbExternalLayouts[cb] =
+                std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState)
+                    ? VK_IMAGE_LAYOUT_GENERAL
+                    : newLayout;
         }
         if (isLayoutTransition ||
             cmdBufferInfo->cbLayouts.find(cb) == cmdBufferInfo->cbLayouts.end()) {
@@ -10146,6 +10153,31 @@ class VkDecoderGlobalState::Impl {
                         releasedColorBuffers.merge(cmdBufferInfo->releasedColorBuffers);
                         for (const auto& ite : cmdBufferInfo->cbLayouts) {
                             m_vkEmulation->setColorBufferCurrentLayout(ite.first, ite.second);
+                        }
+                    }
+                }
+            } else {
+                // Nothing is synchronized with GL here, but the host still composes and displays
+                // these ColorBuffers. It has to acquire them in the layout the guest released
+                // them in: from any other the contents may be lost. The layout of one that is
+                // not released is only better than none.
+                for (uint32_t i = 0; i < submitCount; i++) {
+                    for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+                        const CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(
+                            mCommandBufferInfo, getCommandBuffer(pSubmits[i], j));
+                        if (!cmdBufferInfo) {
+                            continue;
+                        }
+                        for (const auto& [cb, layout] : cmdBufferInfo->cbExternalLayouts) {
+                            m_vkEmulation->updateColorBufferLayoutAndQueue(
+                                cb, layout, VK_QUEUE_FAMILY_EXTERNAL);
+                        }
+                        for (const auto& [cb, layout] : cmdBufferInfo->cbLayouts) {
+                            if (cmdBufferInfo->cbExternalLayouts.count(cb) == 0 &&
+                                m_vkEmulation->getColorBufferCurrentLayout(cb) ==
+                                    VK_IMAGE_LAYOUT_UNDEFINED) {
+                                m_vkEmulation->setColorBufferCurrentLayout(cb, layout);
+                            }
                         }
                     }
                 }

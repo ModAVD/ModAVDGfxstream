@@ -246,6 +246,61 @@ TEST_F(VkEmulationBufferTransferTest, RoundTripsDepthStencilColorBufferContents)
     }
 }
 
+// The host may compose or display a ColorBuffer before it knows the layout of its contents. They
+// must not be lost to a transition from VK_IMAGE_LAYOUT_UNDEFINED.
+TEST_F(VkEmulationBufferTransferTest, ReadingColorBufferOfUnknownLayoutDoesNotDiscardIt) {
+    constexpr uint32_t kSource = 21;
+    constexpr uint32_t kDisplayed = 22;
+    constexpr uint32_t kTarget = 23;
+    for (const uint32_t handle : {kSource, kDisplayed, kTarget}) {
+        ASSERT_TRUE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, handle,
+                                                /*vulkanOnly=*/true,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                /*mipLevels=*/1));
+    }
+
+    const auto source =
+        mVkEmu->prepareColorBufferForComposition(kSource, /*colorBufferIsTarget=*/false);
+    ASSERT_NE(source, nullptr);
+    EXPECT_NE(source->preBorrowLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+    EXPECT_EQ(source->postBorrowLayout, source->preBorrowLayout);
+
+    const auto displayed = mVkEmu->prepareColorBufferForDisplay(kDisplayed);
+    ASSERT_NE(displayed, nullptr);
+    EXPECT_NE(displayed->preBorrowLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+
+    // A target is drawn from scratch.
+    const auto target =
+        mVkEmu->prepareColorBufferForComposition(kTarget, /*colorBufferIsTarget=*/true);
+    ASSERT_NE(target, nullptr);
+    EXPECT_EQ(target->preBorrowLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+
+    for (const uint32_t handle : {kSource, kDisplayed, kTarget}) {
+        mVkEmu->teardownVkColorBuffer(handle);
+    }
+}
+
+TEST_F(VkEmulationBufferTransferTest, ComposesColorBufferAsTheGuestReleasedIt) {
+    constexpr uint32_t kHandle = 24;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(16, 16, GfxstreamFormat::R8G8B8A8_UNORM, kHandle,
+                                            /*vulkanOnly=*/true,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                            /*mipLevels=*/1));
+    mVkEmu->updateColorBufferLayoutAndQueue(kHandle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_QUEUE_FAMILY_EXTERNAL);
+
+    const auto source =
+        mVkEmu->prepareColorBufferForComposition(kHandle, /*colorBufferIsTarget=*/false);
+    ASSERT_NE(source, nullptr);
+    EXPECT_EQ(source->preBorrowLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(source->preBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+    // The guest gets it back the same way.
+    EXPECT_EQ(source->postBorrowLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    EXPECT_EQ(source->postBorrowQueueFamilyIndex, VK_QUEUE_FAMILY_EXTERNAL);
+
+    mVkEmu->teardownVkColorBuffer(kHandle);
+}
+
 // Builds a global VulkanDispatch populated exclusively with the 5 global-level Vulkan
 // commands allowed with a NULL VkInstance (per Vulkan 1.2+ and Khronos ICD rules, e.g.
 // when libvulkan_lvp is loaded directly without the Vulkan loader in Windows

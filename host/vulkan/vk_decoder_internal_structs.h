@@ -808,6 +808,9 @@ struct CommandBufferInfo {
     std::unordered_set<HandleType> releasedColorBuffers;
     std::unordered_set<VkImage> renderedShadowImages;
     std::unordered_map<HandleType, VkImageLayout> cbLayouts;
+    // The ColorBuffers released to VK_QUEUE_FAMILY_EXTERNAL and not acquired again, with the
+    // layout they were left in.
+    std::unordered_map<HandleType, VkImageLayout> cbExternalLayouts;
     std::unordered_map<VkImage, VkImageLayout> imageLayouts;
     std::unordered_map<VkImage, VkImageLayout> shadowLinearImageLayouts;
 
@@ -826,6 +829,7 @@ struct CommandBufferInfo {
         releasedColorBuffers.clear();
         renderedShadowImages.clear();
         cbLayouts.clear();
+        cbExternalLayouts.clear();
         imageLayouts.clear();
         shadowLinearImageLayouts.clear();
     }
