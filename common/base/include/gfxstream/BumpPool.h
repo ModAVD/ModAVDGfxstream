@@ -19,7 +19,7 @@
 #include <new>
 
 #include "gfxstream/Allocator.h"
-#include "gfxstream/StreamMemoryPolicy.h"
+#include "gfxstream/StreamMemoryStats.h"
 
 namespace gfxstream::base {
 
@@ -32,11 +32,13 @@ public:
 
     explicit BumpPool(size_t startingBytes = 4096,
                       bool keepLarge = streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
-                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc)
+                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc,
+                      StreamMemoryCounter* stats = streamMemoryCounter(StreamMemoryClass::OtherPool))
         : mCap(keepLarge ? kMaxAligned : std::max(startingBytes & ~kMask, Burst::kLarge)),
           mKeepLarge(keepLarge),
           mNow(now),
-          mAllocate(allocate) {
+          mAllocate(allocate),
+          mStats(stats) {
         resizeArena(startingBytes & ~kMask);
     }
 
@@ -46,7 +48,8 @@ public:
     ~BumpPool() override {
         // Destruction must never allocate or promote scratch storage.
         releaseBlocks(nullptr);
-        std::free(mSpare);
+        freeBlock(mSpare);
+        if (mStats && mCapacity) mStats->remove(mCapacity);
         std::free(mStorage);
     }
 
@@ -74,14 +77,14 @@ public:
             const auto now = mNow();
             mBurst.note(now);
             if (mBurst.holding(now)) {
-                std::free(mSpare);
+                freeBlock(mSpare);
                 mSpare = mLarge;
             } else {
-                std::free(mSpare);
+                freeBlock(mSpare);
                 mSpare = nullptr;
             }
         } else if (mSpare && !mBurst.holding(mNow())) {
-            std::free(mSpare);
+            freeBlock(mSpare);
             mSpare = nullptr;
         }
         releaseBlocks(mSpare);
@@ -111,7 +114,7 @@ private:
         Block* block = nullptr;
         if (dedicated && mSpare) {
             if (!mBurst.holding(mNow())) {
-                std::free(mSpare);
+                freeBlock(mSpare);
                 mSpare = nullptr;
             } else if (mSpare->size >= size && mSpare->size / 2 <= size) {
                 block = mSpare;
@@ -124,17 +127,24 @@ private:
             void* raw = mAllocate(size + sizeof(Block));
             if (!raw) return nullptr;
             block = new (raw) Block{mBlocks, size};
+            if (mStats) mStats->add(size + sizeof(Block), dedicated);
         }
         mBlocks = block;
         if (dedicated) mLarge = block;
         return block + 1;
     }
 
+    void freeBlock(Block* block) {
+        if (!block) return;
+        if (mStats) mStats->remove(block->size + sizeof(Block));
+        std::free(block);
+    }
+
     void releaseBlocks(Block* spare) {
         while (mBlocks) {
             Block* block = mBlocks;
             mBlocks = block->next;
-            if (block != spare) std::free(block);
+            if (block != spare) freeBlock(block);
         }
     }
 
@@ -142,6 +152,10 @@ private:
         if (!size) return;
         auto* next = static_cast<unsigned char*>(mAllocate(size));
         if (!next) return;
+        if (mStats) {
+            if (mCapacity) mStats->remove(mCapacity);
+            mStats->add(size, size > Burst::kLarge);
+        }
         std::free(mStorage);
         mStorage = next;
         mCapacity = size;
@@ -151,6 +165,7 @@ private:
     const bool mKeepLarge;
     const Burst::Now mNow;
     const Allocate mAllocate;
+    StreamMemoryCounter* const mStats;
     Burst mBurst;
     unsigned char* mStorage = nullptr;
     Block* mBlocks = nullptr;

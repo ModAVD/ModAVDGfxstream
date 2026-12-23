@@ -9106,6 +9106,9 @@ class VkDecoderGlobalState::Impl {
         mMemoryInfo[*pMemory] = MemoryInfo();
         auto& memoryInfo = mMemoryInfo[*pMemory];
         memoryInfo.size = plan.allocationSize;
+        memoryInfo.statistics = gfxstream::base::StreamMemoryTicket(
+            gfxstream::base::streamMemoryCounter(gfxstream::base::StreamMemoryClass::VkMemory),
+            memoryInfo.size);
         memoryInfo.device = device;
         memoryInfo.memoryIndex = plan.hostMemoryInfo.index;
         memoryInfo.boundColorBuffer = plan.boundColorBuffer;

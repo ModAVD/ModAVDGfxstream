@@ -40,6 +40,7 @@
 #include "debug_utils_helper.h"
 #include "device_op_tracker.h"
 #include "emulated_textures/compressed_image_info.h"
+#include "gfxstream/StreamMemoryStats.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/handle.h"
 #include "gfxstream/memory/SharedMemory.h"
@@ -174,6 +175,7 @@ struct BoundMemoryRange {
 // This makes it much easier to implement
 // the memory map API.
 struct MemoryInfo {
+    gfxstream::base::StreamMemoryTicket statistics;
     // This indicates whether the VkDecoderGlobalState needs to clean up
     // and unmap the mapped memory; only the owner of the mapped memory
     // should call unmap.

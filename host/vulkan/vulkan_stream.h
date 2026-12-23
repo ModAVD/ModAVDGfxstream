@@ -41,7 +41,8 @@ namespace vk {
 
 class VulkanStream : public gfxstream::StreamWithErrorLogger {
    public:
-    VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features);
+    VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features,
+                 base::StreamMemoryClass memoryClass = base::StreamMemoryClass::VulkanPool);
     ~VulkanStream();
 
     void setStream(IOStream* stream);
@@ -91,7 +92,8 @@ class VulkanStream : public gfxstream::StreamWithErrorLogger {
 
 class VulkanMemReadingStream : public VulkanStream {
    public:
-    VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features);
+    VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features,
+                           base::StreamMemoryClass memoryClass = base::StreamMemoryClass::VulkanPool);
     ~VulkanMemReadingStream();
 
     void setBuf(uint8_t* buf);

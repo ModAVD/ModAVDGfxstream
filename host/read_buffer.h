@@ -15,7 +15,7 @@
 */
 #pragma once
 
-#include "gfxstream/StreamMemoryPolicy.h"
+#include "gfxstream/StreamMemoryStats.h"
 #include "render-utils/stream.h"
 #include "gfxstream/host/iostream.h"
 
@@ -50,6 +50,7 @@ private:
     const bool m_keepLarge;
     const Burst::Now m_now;
     const Allocate m_allocate;
+    base::StreamMemoryStats* const m_stats;
     Burst m_burst;
     Burst::Clock::time_point m_retryShrink = Burst::Clock::time_point::min();
     bool m_shrinkWarning = false;

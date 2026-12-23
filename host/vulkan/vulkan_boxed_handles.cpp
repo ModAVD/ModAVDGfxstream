@@ -266,7 +266,12 @@ VulkanMemReadingStream* BoxedHandleManager::getOrCreateReadStream(
     }
     // Construct outside the store lock so |newStream|'s constructor/destructor never run while
     // holding the store lock.
-    auto newStream = std::make_unique<VulkanMemReadingStream>(nullptr, features);
+    // Account at the pool itself, not just VulkanStream::clearPool(): generated
+    // command-buffer sub-decoding calls pool->freeAll() directly.
+    const auto memoryClass = expectedTag == Tag_VkCommandBuffer
+                                 ? base::StreamMemoryClass::CommandPool
+                                 : base::StreamMemoryClass::VulkanPool;
+    auto newStream = std::make_unique<VulkanMemReadingStream>(nullptr, features, memoryClass);
     const uint64_t rawHandle = toRaw(handle);
     return mStore.withLocked(rawHandle, [&](BoxedHandleInfo* info) -> VulkanMemReadingStream* {
         if (info == nullptr || info->tag != expectedTag) {

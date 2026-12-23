@@ -183,5 +183,75 @@ TEST(BumpPool, IndependentPoolsDestroyLiveBlocksOnSeveralThreadsWithoutAllocatin
     EXPECT_EQ(done.load(), 3);
 }
 
+TEST(ModavdStreamMemory, CountsDirectCommandPoolBoundariesAndDestruction) {
+    testTime = {};
+    StreamMemoryStats stats;
+    auto& cmd = stats.counter(StreamMemoryClass::CommandPool);
+    auto& vk = stats.counter(StreamMemoryClass::VulkanPool);
+    {
+        BumpPool commands(64, false, now, allocate, &cmd);
+        BumpPool decoding(128, false, now, allocate, &vk);
+        EXPECT_EQ(cmd.bytes(), uint64_t{64});
+        EXPECT_EQ(vk.bytes(), uint64_t{128});
+        ASSERT_NE(commands.alloc(kBig), nullptr);
+        EXPECT_GT(cmd.bytes(), kBig);
+        // Same direct freeAll used by the generated command-buffer subdecoder.
+        commands.freeAll();
+        EXPECT_EQ(cmd.bytes(), uint64_t{64});
+        ASSERT_NE(commands.alloc(kBig), nullptr);
+        commands.freeAll();
+        const auto held = cmd.bytes();
+        EXPECT_GT(held, kBig);
+        const auto allocs = cmd.largeAllocations();
+        ASSERT_NE(commands.alloc(kBig), nullptr);
+        commands.freeAll();
+        EXPECT_EQ(cmd.bytes(), held);
+        EXPECT_EQ(cmd.largeAllocations(), allocs);
+        testTime += Burst::kHold;
+        commands.freeAll();
+        EXPECT_EQ(cmd.bytes(), uint64_t{64});
+        EXPECT_EQ(vk.bytes(), uint64_t{128});
+    }
+    EXPECT_EQ(cmd.bytes(), uint64_t{0});
+    EXPECT_EQ(vk.bytes(), uint64_t{0});
+}
+
+TEST(ModavdStreamMemory, ConcurrentPoolsAndReportCadence) {
+    StreamMemoryStats stats;
+    auto& counter = stats.counter(StreamMemoryClass::CommandPool);
+    std::atomic<int> reports{0};
+    std::atomic<int> ready{0};
+    auto run = [&] {
+        BumpPool pool(64, false, now, allocate, &counter);
+        if (pool.alloc(128)) ++ready;
+        if (stats.claimReport({})) ++reports;
+    };
+    std::thread a(run), b(run), c(run);
+    a.join();
+    b.join();
+    c.join();
+    EXPECT_EQ(ready.load(), 3);
+    EXPECT_EQ(counter.bytes(), uint64_t{0});
+    EXPECT_EQ(reports.load(), 1);
+    EXPECT_FALSE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::seconds(59)));
+    EXPECT_TRUE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::minutes(1)));
+    EXPECT_FALSE(stats.claimReport(StreamMemoryStats::Clock::time_point{} + std::chrono::minutes(1)));
+}
+
+TEST(ModavdStreamMemory, VulkanMemoryAccountingFollowsMovedOwnership) {
+    StreamMemoryStats stats;
+    auto& vk = stats.counter(StreamMemoryClass::VkMemory);
+    {
+        StreamMemoryTicket first(&vk, 1024);
+        StreamMemoryTicket second(&vk, 2048);
+        EXPECT_EQ(vk.bytes(), uint64_t{3072});
+        second = std::move(first);
+        EXPECT_EQ(vk.bytes(), uint64_t{1024});
+        StreamMemoryTicket extracted(std::move(second));
+        EXPECT_EQ(vk.bytes(), uint64_t{1024});
+    }
+    EXPECT_EQ(vk.bytes(), uint64_t{0});
+}
+
 }  // namespace base
 }  // namespace gfxstream

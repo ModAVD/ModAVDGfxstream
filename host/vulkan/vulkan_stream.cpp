@@ -25,7 +25,11 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
-VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features) : mStream(stream) {
+VulkanStream::VulkanStream(IOStream* stream, const gfxstream::host::FeatureSet& features,
+                           base::StreamMemoryClass memoryClass)
+    : mPool(4096, base::streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
+            base::LargeStreamBurst::Clock::now, std::malloc, base::streamMemoryCounter(memoryClass)),
+      mStream(stream) {
     unsetHandleMapping();
 
     if (features.VulkanNullOptionalStrings.enabled()) {
@@ -173,8 +177,10 @@ uint32_t VulkanStream::getFeatureBits() const { return mFeatureBits; }
 
 gfxstream::base::BumpPool* VulkanStream::pool() { return &mPool; }
 
-VulkanMemReadingStream::VulkanMemReadingStream(uint8_t* start, const gfxstream::host::FeatureSet& features)
-    : VulkanStream(nullptr, features), mStart(start) {}
+VulkanMemReadingStream::VulkanMemReadingStream(uint8_t* start,
+                                               const gfxstream::host::FeatureSet& features,
+                                               base::StreamMemoryClass memoryClass)
+    : VulkanStream(nullptr, features, memoryClass), mStart(start) {}
 
 VulkanMemReadingStream::~VulkanMemReadingStream() {}
 

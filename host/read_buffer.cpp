@@ -20,6 +20,16 @@
 #include <string.h>
 
 #include <algorithm>
+#include <ctime>
+#include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 #include "gfxstream/common/logging.h"
 
@@ -35,17 +45,51 @@ size_t doubleBelow(size_t n, size_t cap) {
     return n <= cap / 2 ? n * 2 : cap;
 }
 
+void maybeReportMemory(base::StreamMemoryStats& stats) {
+    if (!stats.claimReport(base::StreamMemoryStats::Clock::now())) return;
+    using Kind = base::StreamMemoryClass;
+    const auto& read = stats.counter(Kind::ReadBuffer);
+    const auto& streams = stats.counter(Kind::VulkanPool);
+    const auto& commands = stats.counter(Kind::CommandPool);
+    const auto& other = stats.counter(Kind::OtherPool);
+    const auto& vkMemory = stats.counter(Kind::VkMemory);
+    const auto commandBytes = commands.bytes();
+    std::string commit = "-";
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX usage{};
+    usage.cb = sizeof(usage);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage), sizeof(usage))) {
+        commit = std::to_string(usage.PrivateUsage);
+    }
+#endif
+    // Relaxed atomics give an observational snapshot, not a synchronization point.
+    GFXSTREAM_WARNING(
+        "MAS: memory readBufBytes=%llu readBufLargeGrows=%llu vkPoolBytes=%llu "
+        "commandPoolBytes=%llu vkPoolLargeAllocs=%llu otherPoolBytes=%llu "
+        "vkAllocBytes=%llu privateCommitBytes=%s wallEpochSeconds=%lld",
+        static_cast<unsigned long long>(read.bytes()),
+        static_cast<unsigned long long>(read.largeAllocations()),
+        static_cast<unsigned long long>(streams.bytes() + commandBytes),
+        static_cast<unsigned long long>(commandBytes),
+        static_cast<unsigned long long>(streams.largeAllocations() + commands.largeAllocations()),
+        static_cast<unsigned long long>(other.bytes()), static_cast<unsigned long long>(vkMemory.bytes()),
+        commit.c_str(), static_cast<long long>(std::time(nullptr)));
+}
+
 }  // namespace
 
 ReadBuffer::ReadBuffer(size_t bufsize, bool keepLarge, Burst::Now now, Allocate allocate)
     : m_normalSize(std::clamp<size_t>(bufsize, 1, kMaxCapacity)),
       m_keepLarge(keepLarge),
       m_now(now),
-      m_allocate(allocate) {
+      m_allocate(allocate),
+      m_stats(base::enabledStreamMemoryStats()) {
     resize(m_normalSize);
 }
 
 ReadBuffer::~ReadBuffer() {
+    if (m_stats && m_size) m_stats->counter(base::StreamMemoryClass::ReadBuffer).remove(m_size);
     free(m_buf);
 }
 
@@ -53,6 +97,11 @@ bool ReadBuffer::resize(size_t size) {
     auto* next = static_cast<unsigned char*>(m_allocate(size));
     if (!next) return false;
     if (m_validData) memcpy(next, m_readPtr, m_validData);
+    if (m_stats) {
+        auto& counter = m_stats->counter(base::StreamMemoryClass::ReadBuffer);
+        if (m_size) counter.remove(m_size);
+        counter.add(size, size > m_size && size > Burst::kLarge);
+    }
     free(m_buf);
     m_buf = m_readPtr = next;
     m_size = size;
@@ -111,6 +160,7 @@ int ReadBuffer::getData(IOStream* stream, size_t minSize) {
         }
     }
     if (!large && normalTarget <= m_size) m_normalSize = normalTarget;
+    if (m_stats) maybeReportMemory(*m_stats);
 
     // The full capacity can fit required, but the usable tail may not; compact
     // the unconsumed bytes only when we need to.
