@@ -193,3 +193,15 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+
+cc_test(
+    name = "modavd_win32_stack_tests",
+    srcs = ["Win32StackPlan_unittest.cpp"],
+    copts = GFXSTREAM_COMMON_COPTS,
+    target_compatible_with = ["@platforms//os:windows"],
+    deps = [
+        ":gfxstream_common_base_headers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

@@ -19,7 +19,9 @@
 
 #include <processthreadsapi.h>
 
+#include "gfxstream/StreamMemoryPolicy.h"
 #include "gfxstream/threads/Thread.h"
+#include "gfxstream/threads/Win32StackPlan.h"
 #include "gfxstream/system/Win32UnicodeString.h"
 
 namespace gfxstream {
@@ -45,8 +47,9 @@ bool Thread::start() {
     bool ret = true;
     mStarted = true;
     DWORD threadId = 0;
-    mThread = CreateThread(NULL, mStackSize, &Thread::thread_main, this, 0,
-                           &threadId);
+    static const bool commitStack = streamMemoryOption("ANDROID_EMU_THREAD_STACK_COMMIT");
+    const auto plan = planWin32ThreadStack(mStackSize, commitStack);
+    mThread = CreateThread(NULL, plan.size, &Thread::thread_main, this, plan.flags, &threadId);
     if (!mThread) {
         // don't reset mStarted: we're artifically limiting the user's
         // ability to retry the failed starts here.
