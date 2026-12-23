@@ -182,3 +182,14 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+
+cc_test(
+    name = "modavd_bump_pool_tests",
+    srcs = ["BumpPool_unittest.cpp"],
+    copts = GFXSTREAM_COMMON_COPTS,
+    deps = [
+        ":gfxstream_common_base_headers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

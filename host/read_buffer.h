@@ -15,6 +15,7 @@
 */
 #pragma once
 
+#include "gfxstream/StreamMemoryPolicy.h"
 #include "render-utils/stream.h"
 #include "gfxstream/host/iostream.h"
 
@@ -23,22 +24,40 @@ namespace host {
 
 class ReadBuffer {
 public:
-    explicit ReadBuffer(size_t bufSize);
+    using Burst = base::LargeStreamBurst;
+    using Allocate = void* (*)(size_t);  // malloc-compatible; injectable for OOM tests.
+
+    explicit ReadBuffer(size_t bufSize,
+                        bool keepLarge = base::streamMemoryOption("ANDROID_EMU_READBUF_KEEP_LARGE"),
+                        Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc);
     ~ReadBuffer();
+    ReadBuffer(const ReadBuffer&) = delete;
+    ReadBuffer& operator=(const ReadBuffer&) = delete;
 
     void setNeededFreeTailSize(size_t size);
     int getData(IOStream *stream, size_t minSize); // get fresh data from the stream
     unsigned char *buf() { return m_readPtr; } // return the next read location
+    size_t capacity() const { return m_size; }
     size_t validData() const { return m_validData; } // return the amount of valid data in readptr
     void consume(size_t amount); // notify that 'amount' data has been consumed;
 
     void onLoad(gfxstream::Stream* stream);
     void onSave(gfxstream::Stream* stream);
 private:
-    unsigned char *m_buf;
-    unsigned char *m_readPtr;
-    size_t m_size;
-    size_t m_validData;
+    bool resize(size_t size);
+
+    size_t m_normalSize;
+    const bool m_keepLarge;
+    const Burst::Now m_now;
+    const Allocate m_allocate;
+    Burst m_burst;
+    Burst::Clock::time_point m_retryShrink = Burst::Clock::time_point::min();
+    bool m_shrinkWarning = false;
+    bool m_countedLarge = false;
+    unsigned char* m_buf = nullptr;
+    unsigned char* m_readPtr = nullptr;
+    size_t m_size = 0;
+    size_t m_validData = 0;
 
     size_t m_neededFreeTailSize = 0;
 };

@@ -351,3 +351,18 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "modavd_read_buffer_tests",
+    srcs = ["read_buffer.cpp", "read_buffer.h", "read_buffer_unittest.cpp"],
+    copts = GFXSTREAM_HOST_COPTS,
+    linkopts = GFXSTREAM_HOST_LINKOPTS,
+    local_defines = GFXSTREAM_HOST_DEFINES,
+    deps = [
+        ":gfxstream_backend_headers",
+        "//common/base:gfxstream_common_base_headers",
+        "//common/logging:gfxstream_common_logging",
+        "//host/iostream:gfxstream_host_iostream",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

@@ -14,75 +14,151 @@
 
 #pragma once
 
-#include "gfxstream/AlignedBuf.h"
+#include <algorithm>
+#include <cstdint>
+#include <new>
+
 #include "gfxstream/Allocator.h"
+#include "gfxstream/StreamMemoryPolicy.h"
 
-#include <vector>
-#include <unordered_set>
+namespace gfxstream::base {
 
-#include <inttypes.h>
-
-namespace gfxstream {
-namespace base {
-
-// Class to make it easier to set up memory regions where it is fast
-// to allocate buffers AND we don't care about freeing individual pieces,
-// BUT it's necessary to preserve previous pointer values in between the first
-// alloc() after a freeAll(), and the freeAll() itself, allowing some sloppy use of
-// malloc in the first pass while we find out how much data was needed.
+// One arena per consumer (the decoder or the Vulkan stream). Returned pointers are valid
+// until freeAll(). Neither that boundary nor destruction may race that consumer's alloc().
 class BumpPool : public Allocator {
 public:
-    BumpPool(size_t startingBytes = 4096) : mStorage(startingBytes / sizeof(uint64_t))  { }
-    // All memory allocated by this pool
-    // is automatically deleted when the pool
-    // is deconstructed.
-    ~BumpPool() {
-        freeAll();
+    using Allocate = void* (*)(size_t);  // malloc-compatible; injectable for OOM tests.
+    using Burst = LargeStreamBurst;
+
+    explicit BumpPool(size_t startingBytes = 4096,
+                      bool keepLarge = streamMemoryOption("ANDROID_EMU_BUMPPOOL_KEEP_LARGE"),
+                      Burst::Now now = Burst::Clock::now, Allocate allocate = std::malloc)
+        : mCap(keepLarge ? kMaxAligned : std::max(startingBytes & ~kMask, Burst::kLarge)),
+          mKeepLarge(keepLarge),
+          mNow(now),
+          mAllocate(allocate) {
+        resizeArena(startingBytes & ~kMask);
+    }
+
+    BumpPool(const BumpPool&) = delete;
+    BumpPool& operator=(const BumpPool&) = delete;
+
+    ~BumpPool() override {
+        // Destruction must never allocate or promote scratch storage.
+        releaseBlocks(nullptr);
+        std::free(mSpare);
+        std::free(mStorage);
     }
 
     void* alloc(size_t wantedSize) override {
-        size_t padding = sizeof(uint64_t) - 1;
-        if (wantedSize > SIZE_MAX - padding) {
-            return nullptr;
-        }
-        size_t wantedSizeRoundedUp =
-            sizeof(uint64_t) * ((wantedSize + padding) / (sizeof(uint64_t)));
+        if (wantedSize > kMaxAligned) return nullptr;
+        const size_t size = (std::max(wantedSize, size_t{1}) + kMask) & ~kMask;
+        if (!mKeepLarge && size > Burst::kLarge) return allocBlock(size, true);
 
-        if (wantedSizeRoundedUp > mStorage.size() * sizeof(uint64_t) - mAllocPos) {
-            void* fallbackPtr = malloc(wantedSizeRoundedUp);
-            if (!fallbackPtr) {
-                return nullptr;
-            }
-            mTotalWantedThisGeneration += wantedSizeRoundedUp;
-            mNeedRealloc = true;
-            mFallbackPtrs.insert(fallbackPtr);
-            return fallbackPtr;
+        void* result;
+        if (size <= mCapacity - mPos) {
+            result = mStorage + mPos;
+            mPos += size;
+        } else {
+            result = allocBlock(size, false);
+            if (!result) return nullptr;
         }
-        mTotalWantedThisGeneration += wantedSizeRoundedUp;
-        void* allocPtr = (void*)(((unsigned char*)mStorage.data()) + mAllocPos);
-        mAllocPos += wantedSizeRoundedUp;
-        return allocPtr;
+        mWanted += std::min(size, mCap - mWanted);
+        return result;
     }
 
     void freeAll() {
-        mAllocPos = 0;
-        if (mNeedRealloc) {
-            mStorage.resize((mTotalWantedThisGeneration * 2) / sizeof(uint64_t));
-            mNeedRealloc = false;
-            for (auto ptr : mFallbackPtrs) {
-                free(ptr);
+        // Only this generation's first dedicated block notes the burst. Several allocations
+        // in one command are not several commands. Hold one compatible block at most.
+        if (mLarge) {
+            const auto now = mNow();
+            mBurst.note(now);
+            if (mBurst.holding(now)) {
+                std::free(mSpare);
+                mSpare = mLarge;
+            } else {
+                std::free(mSpare);
+                mSpare = nullptr;
             }
-            mFallbackPtrs.clear();
+        } else if (mSpare && !mBurst.holding(mNow())) {
+            std::free(mSpare);
+            mSpare = nullptr;
         }
-        mTotalWantedThisGeneration = 0;
+        releaseBlocks(mSpare);
+        mLarge = nullptr;
+        mPos = 0;
+        if (mWanted > mCapacity) {
+            // At this point no old pointers are live. On failure keep the old arena;
+            // subsequent generations can keep using malloc blocks and retry promotion.
+            resizeArena(mWanted <= mCap / 2 ? mWanted * 2 : mCap);
+        }
+        mWanted = 0;
     }
+
+    size_t storageBytes() const { return mCapacity; }
+    size_t spareBytes() const { return mSpare ? mSpare->size : 0; }
+
 private:
-    AlignedBuf<uint64_t, 8> mStorage;
-    std::unordered_set<void*> mFallbackPtrs;
-    size_t mAllocPos = 0;
-    size_t mTotalWantedThisGeneration = 0;
-    bool mNeedRealloc = false;
+    static constexpr size_t kMask = alignof(uint64_t) - 1;
+    static constexpr size_t kMaxAligned = SIZE_MAX & ~kMask;
+
+    struct alignas(uint64_t) Block {
+        Block* next;
+        size_t size;
+    };
+
+    void* allocBlock(size_t size, bool dedicated) {
+        Block* block = nullptr;
+        if (dedicated && mSpare) {
+            if (!mBurst.holding(mNow())) {
+                std::free(mSpare);
+                mSpare = nullptr;
+            } else if (mSpare->size >= size && mSpare->size / 2 <= size) {
+                block = mSpare;
+                mSpare = nullptr;
+                block->next = mBlocks;
+            }
+        }
+        if (!block) {
+            if (size > SIZE_MAX - sizeof(Block)) return nullptr;
+            void* raw = mAllocate(size + sizeof(Block));
+            if (!raw) return nullptr;
+            block = new (raw) Block{mBlocks, size};
+        }
+        mBlocks = block;
+        if (dedicated) mLarge = block;
+        return block + 1;
+    }
+
+    void releaseBlocks(Block* spare) {
+        while (mBlocks) {
+            Block* block = mBlocks;
+            mBlocks = block->next;
+            if (block != spare) std::free(block);
+        }
+    }
+
+    void resizeArena(size_t size) {
+        if (!size) return;
+        auto* next = static_cast<unsigned char*>(mAllocate(size));
+        if (!next) return;
+        std::free(mStorage);
+        mStorage = next;
+        mCapacity = size;
+    }
+
+    const size_t mCap;
+    const bool mKeepLarge;
+    const Burst::Now mNow;
+    const Allocate mAllocate;
+    Burst mBurst;
+    unsigned char* mStorage = nullptr;
+    Block* mBlocks = nullptr;
+    Block* mLarge = nullptr;
+    Block* mSpare = nullptr;
+    size_t mCapacity = 0;
+    size_t mPos = 0;
+    size_t mWanted = 0;
 };
 
-} // namespace base
-} // namespace gfxstream
+}  // namespace gfxstream::base
