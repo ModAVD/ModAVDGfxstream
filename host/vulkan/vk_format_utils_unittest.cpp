@@ -51,6 +51,39 @@ TEST(EmulatedCompressedFormatLimits, LegacyAndExtendedAgreeAndKeepImageTransfer)
     EXPECT_EQ(props3.bufferFeatures, kSampled);
 }
 
+TEST(EmulatedCompressedFormatLimits, IntersectsBc3OptimalFeaturesInBothQueries) {
+    constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    constexpr VkFormatFeatureFlags filter = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    constexpr VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    constexpr VkFormatFeatureFlags2 transfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+    VkFormatProperties legacy = {sampled, sampled | filter | blit, sampled};
+    VkFormatProperties nested = legacy;
+    VkFormatProperties3 extended = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+        .linearTilingFeatures = sampled | transfer,
+        .optimalTilingFeatures = sampled | filter | blit | transfer,
+        .bufferFeatures = sampled,
+    };
+    const VkFormatProperties bc3 = {0, sampled | filter, 0};
+    VkFormatProperties3 bc3Ext = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+        .optimalTilingFeatures = sampled | filter | transfer,
+    };
+    intersectEmulatedCompressedOptimalFeatures(legacy, nullptr, bc3, nullptr);
+    intersectEmulatedCompressedOptimalFeatures(nested, &extended, bc3, &bc3Ext);
+    applyEmulatedCompressedFormatLimits(true, legacy);
+    applyEmulatedCompressedFormatLimits(true, nested, &extended);
+    EXPECT_EQ(legacy.optimalTilingFeatures, sampled | filter);
+    EXPECT_EQ(nested.optimalTilingFeatures, legacy.optimalTilingFeatures);
+    EXPECT_EQ(extended.optimalTilingFeatures, sampled | filter | transfer);
+    EXPECT_EQ(extended.linearTilingFeatures, sampled | transfer);
+    EXPECT_EQ(nested.linearTilingFeatures, sampled);
+    EXPECT_EQ(extended.bufferFeatures, sampled);
+    bc3Ext.optimalTilingFeatures = 0;
+    intersectEmulatedCompressedOptimalFeatures(nested, &extended, bc3, &bc3Ext);
+    EXPECT_EQ(extended.optimalTilingFeatures, sampled | filter);
+}
+
 TEST(EmulatedCompressedFormatLimits, NativeFormatIsNotRestricted) {
     constexpr auto kStorage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     constexpr auto kStorageHigh = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;

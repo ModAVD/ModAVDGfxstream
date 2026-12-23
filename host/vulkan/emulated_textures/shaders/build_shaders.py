@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+import argparse
+from pathlib import Path
+import subprocess
 
 # This script compiles the image decompression shaders.
 # glslc must be in the path for this script to work
@@ -30,43 +32,37 @@ shaders = [
     ("etc2_rgba8", "Etc2RGBA8"),
 ]
 
-# Template for the compilation command
-command = "glslc -DDIM={dim} --target-env=vulkan1.1 -mfmt=num {input} -o {output}"
-
-output_dir = "compiled"
-
-
-# Compiles a single shader
-# shader: shader source name, without the .comp extension
-# output_prefix: compiled header prefix
-# dim: image dimension. Must be 1, 2 or 3 - for 1D, 2D and 3D respectively
-def compile(shader: str, output_prefix: str, dim: int):
-    input = "{}.comp".format(shader)
-    output = os.path.join(output_dir, "{}_{}D.inl".format(output_prefix, dim))
-    cmd = command.format(dim=dim, input=input, output=output)
-    print("Executing: {}".format(cmd))
-    ret = os.system(cmd)
-    if ret != 0:
-        print("Compiling {} failed.".format(input))
-        exit(ret)
-
-
 def main():
-    # Set the current working directory where the script is located
-    os.chdir(os.path.dirname(os.path.realpath(__file__)))
-    print("Compiling shaders in", os.getcwd())
+    parser = argparse.ArgumentParser(description="Build gfxstream decompression shader headers.")
+    parser.add_argument("--only", action="append", choices=[name for name, _ in shaders],
+                        help="Build just this shader; may be supplied more than once.")
+    parser.add_argument("--dimension", type=int, action="append", choices=(1, 2, 3),
+                        help="Build just this image dimension; may be repeated.")
+    parser.add_argument("--glslc", default="glslc", help="Path to the GLSL compiler on the host.")
+    parser.add_argument("--output-dir", type=Path,
+                        help="Write headers here instead of the source tree's compiled directory.")
+    args = parser.parse_args()
+    source_dir = Path(__file__).resolve().parent
+    output_dir = args.output_dir.resolve() if args.output_dir else source_dir / "compiled"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    glslc = str(Path(args.glslc).resolve()) if Path(args.glslc).is_file() else args.glslc
 
-    # Make sure the shaders are all properly formatted
-    ret = os.system("clang-format -i *.comp *.glsl")
-    if ret != 0:
-        print("Running clang-format failed. Make sure it is available in your PATH.")
-        exit(ret)
+    # Keep the original format-all behavior of an unfiltered invocation. A targeted
+    # rebuild must not rewrite unrelated source or require clang-format on Windows.
+    if not (args.only or args.dimension or args.output_dir):
+        paths = sorted([*source_dir.glob("*.comp"), *source_dir.glob("*.glsl")])
+        subprocess.run(["clang-format", "-i", *(p.name for p in paths)],
+                       cwd=source_dir, check=True)
 
-    os.makedirs(output_dir, exist_ok=True)
-
-    for shader, output_prefix in shaders:
-        for dim in range(1, 4):
-            compile(shader, output_prefix, dim)
+    for name, prefix in shaders:
+        if args.only and name not in args.only:
+            continue
+        default_dimensions = (2,) if name == "astc_to_bc3" else (1, 2, 3)
+        for dim in dict.fromkeys(args.dimension or default_dimensions):
+            cmd = [glslc, f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num",
+                   f"{name}.comp", "-o", str(output_dir / f"{prefix}_{dim}D.inl")]
+            print(subprocess.list2cmdline(cmd), flush=True)
+            subprocess.run(cmd, cwd=source_dir, check=True)
 
 
 if __name__ == "__main__":

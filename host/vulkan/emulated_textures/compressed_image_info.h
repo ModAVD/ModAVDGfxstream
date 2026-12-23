@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "emulated_textures/astc_bc3_stats.h"
 #include "emulated_textures/astc_texture.h"
 #include "emulated_textures/gpu_decompression_pipeline.h"
 #include "goldfish_vk_dispatch.h"
@@ -34,9 +35,21 @@ class CompressedImageInfo {
    public:
     // Static methods
 
-    // Returns the format that this image will be converted to, if the original format isn't
-    // natively supported by the GPU.
-    static VkFormat getOutputFormat(VkFormat compFmt);
+    // Returns the format that an image (or a view) of `compFmt` is converted to, if the original
+    // format isn't natively supported by the GPU. `astcBc3` says whether an ASTC image is
+    // transcoded to BC3 (MAS, see astc_bc3_policy.h); it is ignored for ETC2 / EAC. For a view on
+    // an existing image use getOutputFormatForView(), which uses that image's decision.
+    static VkFormat getOutputFormat(VkFormat compFmt, bool astcBc3);
+
+    // The same, where there is no image to ask: format queries and render pass attachments.
+    // Use the ordinary decoded format; queries may also intersect the opt-in BC3 path.
+    static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
+
+    // With ANDROID_EMU_VK_ASTC_BC3=2 an image of an ASTC format is stored as BC3 or as RGBA8
+    // depending on the image, so format queries have to report only what both support. Returns
+    // the other format to intersect with (the BC3 one), or VK_FORMAT_UNDEFINED when
+    // getOutputFormatWithoutImage() is the only possible output format.
+    static VkFormat getOtherOutputFormatWithoutImage(VkFormat compFmt);
 
     // Returns the image format used to store the compressed data. Each pixel in the compressed
     // mipmaps will hold an entire compressed block.
@@ -70,6 +83,12 @@ class CompressedImageInfo {
 
     // Creates the compressed mipmap images, that is the VkImages holding the compressed data
     void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+
+    // MAS local (ModAVD/ModAVD#254): counts this image in the ASTC / BC3 statistics until it is
+    // destroyed, and logs the first image of each (format, type, reason). Call once, for an image
+    // the guest created (not for the temporary one of a memory requirements query), after
+    // createCompressedMipmapImages().
+    void countInAstcBc3Stats(VulkanDispatch* vk);
 
     // Initializes the resources needed to perform CPU decompression of ASTC textures
     void initAstcCpuDecompression(VulkanDispatch* vk, VkPhysicalDevice physicalDevice);
@@ -128,6 +147,12 @@ class CompressedImageInfo {
         return mCompressedMipmaps[level];
     }
     VkImage outputImage() { return mOutputImage; }
+    // The format of a view on the output image, for a view of `viewFormat` on the emulated image:
+    // follows this image's decision, since the output image holds BC3 or RGBA8 for all its views.
+    VkFormat getOutputFormatForView(VkFormat viewFormat) const {
+        return getOutputFormat(viewFormat, mAstcBc3.bc3);
+    }
+    const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
     void setOutputImage(VkImage image) { mOutputImage = image; }
     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
     bool successfullyDecompressedOnCpu() const {
@@ -185,6 +210,15 @@ class CompressedImageInfo {
 
     // The original compressed format of this image. E.g.: VK_FORMAT_ASTC_4x4_UNORM_BLOCK
     VkFormat mCompressedFormat = VK_FORMAT_UNDEFINED;
+    // MAS local (ModAVD/ModAVD#254): whether this (ASTC) image is transcoded to BC3, decided once
+    // from its create info, and the decoder that follows from it. The output format, the shader
+    // and the dispatch are derived from these, so they are declared before mOutputFormat.
+    AstcBc3Decision mAstcBc3;
+    AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
+    AstcBc3StatsEntry mAstcBc3Stats;
+    // The guest's usage and flags, for the log line.
+    VkImageUsageFlags mGuestUsage = 0;
+    VkImageCreateFlags mGuestFlags = 0;
     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
     VkFormat mOutputFormat = VK_FORMAT_UNDEFINED;
     // The format that we use to store the compressed data, since the original compressed format
@@ -222,6 +256,7 @@ class CompressedImageInfo {
     std::vector<VkImageView> mCompressedMipmapsImageViews;
     std::vector<VkImageView> mOutputImageViews;
     bool mDecompPipelineInitialized = false;
+
 };
 
 }  // namespace vk

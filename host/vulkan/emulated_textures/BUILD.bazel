@@ -1,4 +1,4 @@
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("//:build_variables.bzl", "GFXSTREAM_HOST_COPTS", "GFXSTREAM_HOST_DEFINES", "GFXSTREAM_HOST_LINKOPTS")
 
 package(
@@ -13,12 +13,15 @@ exports_files([
 cc_library(
     name = "gfxstream_host_vulkan_emulated_textures",
     srcs = [
+        "astc_bc3_policy.cpp",
         "astc_texture.cpp",
         "compressed_image_info.cpp",
         "gpu_decompression_pipeline.cpp",
         "shaders/decompression_shaders.h",
     ],
     hdrs = [
+        "astc_bc3_policy.h",
+        "astc_bc3_stats.h",
         "astc_texture.h",
         "compressed_image_info.h",
         "gpu_decompression_pipeline.h",
@@ -37,5 +40,20 @@ cc_library(
         "//host/vulkan:gfxstream_vulkan_server_headers",
         "//host/vulkan/cereal:gfxstream_vulkan_cereal",
         "//third_party/vulkan:gfxstream_vulkan_headers",
+    ],
+)
+
+cc_test(
+    name = "modavd_astc_policy_tests",
+    srcs = ["astc_bc3_policy_unittest.cpp"],
+    copts = GFXSTREAM_HOST_COPTS,
+    local_defines = GFXSTREAM_HOST_DEFINES,
+    linkopts = GFXSTREAM_HOST_LINKOPTS,
+    deps = [
+        ":gfxstream_host_vulkan_emulated_textures",
+        "//common/logging:gfxstream_common_logging",
+        "//third_party/vulkan:gfxstream_vulkan_headers",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
     ],
 )

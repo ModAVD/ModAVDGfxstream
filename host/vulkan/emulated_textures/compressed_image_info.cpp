@@ -229,7 +229,11 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device) : mDevice(device) {}
 CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInfo& createInfo,
                                          GpuDecompressionPipelineManager* pipelineManager)
     : mCompressedFormat(createInfo.format),
-      mOutputFormat(getOutputFormat(mCompressedFormat)),
+      mAstcBc3(GpuDecompressionPipelineManager::astcBc3Decision(createInfo)),
+      mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
+      mGuestUsage(createInfo.usage),
+      mGuestFlags(createInfo.flags),
+      mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.bc3)),
       mCompressedMipmapsFormat(getCompressedMipmapsFormat(mCompressedFormat)),
       mImageType(createInfo.imageType),
       mMipLevels(createInfo.mipLevels),
@@ -240,7 +244,24 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
       mPipelineManager(pipelineManager) {}
 
 // static
-VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt) {
+VkFormat CompressedImageInfo::getOutputFormatWithoutImage(VkFormat compFmt) {
+    return getOutputFormat(compFmt, false);
+}
+
+// static
+VkFormat CompressedImageInfo::getOtherOutputFormatWithoutImage(VkFormat compFmt) {
+    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
+    if (mode == AstcBc3Mode::ColorOnly && astcBc3PossibleForFormat(mode, compFmt)) {
+        return astcOutputFormat(compFmt, true);
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+// static
+VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, bool astcBc3) {
+    if (gfxstream::host::vk::isAstcLdr(compFmt)) {
+        return astcOutputFormat(compFmt, astcBc3);
+    }
     switch (compFmt) {
         case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
         case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
@@ -258,40 +279,6 @@ VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt) {
             return VK_FORMAT_R16G16_UNORM;
         case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
             return VK_FORMAT_R16G16_SNORM;
-        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
-        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
-            return GpuDecompressionPipelineManager::astcDecoder() == AstcDecoder::NewBc3
-                       ? VK_FORMAT_BC3_UNORM_BLOCK
-                       : VK_FORMAT_R8G8B8A8_UNORM;
-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
-            return GpuDecompressionPipelineManager::astcDecoder() == AstcDecoder::NewBc3
-                       ? VK_FORMAT_BC3_SRGB_BLOCK
-                       : VK_FORMAT_R8G8B8A8_SRGB;
         default:
             return compFmt;
     }
@@ -442,6 +429,27 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
     }
+}
+
+void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
+    if (!astcBc3StatsEnabled() || !isAstc() || mAstcBc3Stats.counted() ||
+        mOutputImage == VK_NULL_HANDLE) return;
+    const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
+    AstcBc3Stats& stats = AstcBc3Stats::get();
+    if (stats.firstSeen(mCompressedFormat, mImageType, mAstcBc3.reason)) {
+        GFXSTREAM_WARNING(
+            "MAS: emulated texture %s %s -> %s (%s; ASTC BC3 mode %s) first image "
+            "%ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
+            string_VkFormat(mCompressedFormat), string_VkImageType(mImageType),
+            string_VkFormat(mOutputFormat), string_AstcBc3Reason(mAstcBc3.reason),
+            string_AstcBc3Mode(mode), mExtent.width, mExtent.height, mExtent.depth, mMipLevels,
+            mLayerCount, mGuestUsage, mGuestFlags);
+    }
+    VkMemoryRequirements outputReqs = {};
+    vk->vkGetImageMemoryRequirements(mDevice, mOutputImage, &outputReqs);
+    mAstcBc3Stats = AstcBc3StatsEntry(&stats, mAstcBc3.bc3, mCompressedFormat,
+                                      mAstcBc3.reason, outputReqs.size);
+    stats.maybeLog(mode);
 }
 
 void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
@@ -657,6 +665,7 @@ VkImageCopy2 CompressedImageInfo::getCompressedMipmapsImageCopy(const VkImageCop
 }
 
 void CompressedImageInfo::destroy(VulkanDispatch* vk) {
+    mAstcBc3Stats.release();
     for (const auto& image : mCompressedMipmaps) {
         vk->vkDestroyImage(mDevice, image, nullptr);
     }
@@ -720,7 +729,7 @@ VkResult CompressedImageInfo::initializeDecompressionPipeline(VulkanDispatch* vk
         return VK_SUCCESS;
     }
 
-    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType);
+    mDecompPipeline = mPipelineManager->get(mCompressedFormat, mImageType, mAstcDecoder);
     if (mDecompPipeline == nullptr) {
         GFXSTREAM_ERROR("Failed to initialize GPU decompression pipeline");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -902,7 +911,7 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                           mDecompPipeline->pipeline());
     // For ASTC, the old shader operates per compressed block and the new shaders operate per pixel.
     const bool perPixel =
-        isAstc() && GpuDecompressionPipelineManager::astcDecoder() != AstcDecoder::Old;
+        isAstc() && mAstcDecoder != AstcDecoder::Old;
     const uint32_t baseLayer =
         (mImageType != VK_IMAGE_TYPE_3D) ? std::min(range.baseArrayLayer, mLayerCount) : 0;
     const uint32_t layerCount =
@@ -920,6 +929,11 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                                     mDecompPipeline->pipelineLayout(), 0, 1, &descriptorSet, 0,
                                     nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
+        if (isAstc() && mAstcDecoder == AstcDecoder::NewBc3) {
+            const uint32_t size[2] = {extent.width, extent.height};
+            vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(),
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+        }
         uint32_t dispatchZ = (mImageType != VK_IMAGE_TYPE_3D) ? layerCount : extent.depth;
         vk->vkCmdDispatch(commandBuffer, ceil_div(extent.width, 8), ceil_div(extent.height, 8),
                           dispatchZ);

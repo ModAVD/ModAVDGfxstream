@@ -58,6 +58,7 @@
 //     otherwise it will give wrong results.
 //
 //   - TODO(gregschlom): Check if the results are correct for image sizes that aren't multiples of 4
+//     MAS local (ModAVD/ModAVD#254): decodeRGBA() clamps to the level's size, see there.
 
 #version 450 core
 #include "astc_decompressor.glsl"
@@ -78,10 +79,15 @@ layout(binding = 1, rgba32ui) writeonly uniform WITH_TYPE(uimage) dstImage;
 
 layout(constant_id = 0) const uint kBlockSizeX = 4;
 layout(constant_id = 1) const uint kBlockSizeY = 4;
+layout(push_constant) uniform MipBounds {
+    uvec2 size;
+} mip;
 
 // Decodes an ASTC-encoded pixel at `texelPos` to RGBA
 uvec4 decodeRGBA(uvec2 texelPos, uint layer) {
     const uvec2 kBlockSize = uvec2(kBlockSizeX, kBlockSizeY);
+    // A workgroup always covers 8x8 texels. Repeat edge texels on small mips.
+    texelPos = min(texelPos, mip.size - 1u);
     uvec2 blockPos = texelPos / kBlockSize;
     uvec2 posInBlock = texelPos % kBlockSize;
 
@@ -251,7 +257,7 @@ void main() {
     result.b = endpoints.y | (endpoints.x << 16);
     result.a = subgroupClusteredOr(index << (2 * texelId), 16);
 
-    if (texelId == 0) {
+    if (texelId == 0 && all(lessThan(texelCoord, mip.size))) {
         imageStore(dstImage, WITH_TYPE(getPos)(ivec3(texelCoord / 4, layer)), result);
     }
 }

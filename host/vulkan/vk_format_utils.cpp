@@ -38,6 +38,19 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
+void intersectEmulatedCompressedOptimalFeatures(VkFormatProperties& primary,
+                                                VkFormatProperties3* primary3,
+                                                const VkFormatProperties& other,
+                                                const VkFormatProperties3* other3) {
+    primary.optimalTilingFeatures &= other.optimalTilingFeatures;
+    if (primary3) {
+        // If a driver did not populate FormatProperties3, only its legacy bits are known.
+        primary3->optimalTilingFeatures &= other3 && other3->optimalTilingFeatures
+                                               ? other3->optimalTilingFeatures
+                                               : other.optimalTilingFeatures;
+    }
+}
+
 void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& props,
                                          VkFormatProperties3* props3) {
     if (!emulated) return;

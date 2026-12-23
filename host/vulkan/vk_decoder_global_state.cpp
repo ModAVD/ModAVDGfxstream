@@ -4254,6 +4254,7 @@ class VkDecoderGlobalState::Impl {
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
             cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            cmpInfo->countInAstcBc3Stats(vk);
 
             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
                 VulkanDispatch* instanceDispatch = m_vk;
@@ -4969,7 +4970,8 @@ class VkDecoderGlobalState::Impl {
         if (deviceInfo->needEmulatedDecompression(pCreateInfo->format)) {
             if (imageInfo->compressInfo && imageInfo->compressInfo->outputImage()) {
                 createInfo = *pCreateInfo;
-                createInfo.format = CompressedImageInfo::getOutputFormat(pCreateInfo->format);
+                createInfo.format =
+                    imageInfo->compressInfo->getOutputFormatForView(pCreateInfo->format);
                 needEmulatedAlpha = CompressedImageInfo::needEmulatedAlpha(pCreateInfo->format);
                 createInfo.image = imageInfo->compressInfo->outputImage();
                 pCreateInfo = &createInfo;
@@ -10067,6 +10069,9 @@ class VkDecoderGlobalState::Impl {
                               const VkSubmitInfoType* pSubmits, VkFence fence) {
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
+        if (astcBc3StatsEnabled()) {
+            AstcBc3Stats::get().maybeLog(GpuDecompressionPipelineManager::astcBc3Mode());
+        }
 
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;
@@ -10999,7 +11004,8 @@ class VkDecoderGlobalState::Impl {
                                pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
             for (auto& attachment : attachments) {
                 if (needReformat && deviceInfo->needEmulatedDecompression(attachment.format)) {
-                    attachment.format = CompressedImageInfo::getOutputFormat(attachment.format);
+                    attachment.format =
+                        CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
                 }
                 attachment.initialLayout =
                     m_vkEmulation->adjustImageLayout(attachment.initialLayout);
@@ -13583,12 +13589,34 @@ class VkDecoderGlobalState::Impl {
         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
         const bool emulated = isEmulatedCompressedTexture(format, physicalDevice, vk);
         getPhysicalDeviceFormatPropertiesFunc(
-            physicalDevice, emulated ? CompressedImageInfo::getOutputFormat(format) : format,
+            physicalDevice, emulated ? CompressedImageInfo::getOutputFormatWithoutImage(format)
+                                     : format,
             pFormatProperties);
+        const VkFormat other =
+            emulated ? CompressedImageInfo::getOtherOutputFormatWithoutImage(format)
+                     : VK_FORMAT_UNDEFINED;
         if constexpr (std::is_same_v<VkFormatProperties1or2, VkFormatProperties2>) {
+            VkFormatProperties3* props3 = vk_find_struct<VkFormatProperties3>(pFormatProperties);
+            if (other != VK_FORMAT_UNDEFINED) {
+                VkFormatProperties3 other3 = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+                VkFormatProperties2 other2 = {
+                    .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                    .pNext = props3 ? &other3 : nullptr,
+                };
+                getPhysicalDeviceFormatPropertiesFunc(physicalDevice, other, &other2);
+                intersectEmulatedCompressedOptimalFeatures(
+                    pFormatProperties->formatProperties, props3, other2.formatProperties,
+                    props3 ? &other3 : nullptr);
+            }
             applyEmulatedCompressedFormatLimits(emulated, pFormatProperties->formatProperties,
-                                                vk_find_struct<VkFormatProperties3>(pFormatProperties));
+                                                props3);
         } else {
+            if (other != VK_FORMAT_UNDEFINED) {
+                VkFormatProperties otherProps = {};
+                getPhysicalDeviceFormatPropertiesFunc(physicalDevice, other, &otherProps);
+                intersectEmulatedCompressedOptimalFeatures(*pFormatProperties, nullptr,
+                                                          otherProps, nullptr);
+            }
             applyEmulatedCompressedFormatLimits(emulated, *pFormatProperties);
         }
         maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);

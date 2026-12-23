@@ -26,6 +26,13 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
+// Only optimal tiling may use two different host formats, so advertise their common
+// features for both the legacy property query and the extended format-feature bits.
+void intersectEmulatedCompressedOptimalFeatures(VkFormatProperties& primary,
+                                                VkFormatProperties3* primary3,
+                                                const VkFormatProperties& other,
+                                                const VkFormatProperties3* other3);
+
 // Restrict only emulated compressed formats; native formats keep their reported usage.
 void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& properties,
                                          VkFormatProperties3* properties3 = nullptr);

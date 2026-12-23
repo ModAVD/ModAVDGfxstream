@@ -40,6 +40,8 @@
 #include "gfxstream/system/System.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
 #include "render-utils/Renderer.h"
+#include "emulated_textures/astc_bc3_stats.h"
+#include "emulated_textures/gpu_decompression_pipeline.h"
 #include "vk_decoder_global_state.h"
 #include "vk_emulated_physical_device_memory.h"
 #include "vk_format_utils.h"
@@ -1714,6 +1716,70 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
     return emulation;
 }
 
+// MAS local (ModAVD/ModAVD#254): what astcBc3MissingHostSupport() looks at.
+static AstcBc3HostCaps queryAstcBc3HostCaps(
+    VulkanDispatch* ivk, VkPhysicalDevice physicalDevice,
+    PFN_vkGetPhysicalDeviceProperties2KHR getProperties2, uint32_t instanceApiVersion,
+    const VkPhysicalDeviceProperties& props,
+    const std::vector<VkExtensionProperties>& deviceExtensions) {
+    AstcBc3HostCaps caps;
+    caps.instanceApiVersion = instanceApiVersion;
+    caps.deviceApiVersion = props.apiVersion;
+    if (getProperties2 && instanceApiVersion >= VK_API_VERSION_1_1 &&
+        props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceProperties2 props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        };
+        VkPhysicalDeviceSubgroupProperties subgroup = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        };
+        VkPhysicalDeviceSubgroupSizeControlProperties sizeControl = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+        };
+        // Chained by hand: vk_append_struct() only knows the structs registered in
+        // vk_struct_id.h, and the size control one is not.
+        props2.pNext = &subgroup;
+        const bool sizeControlKnown =
+            props.apiVersion >= VK_API_VERSION_1_3 ||
+            vk_util::extensionSupported(deviceExtensions,
+                                        VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        if (sizeControlKnown) {
+            subgroup.pNext = &sizeControl;
+        }
+        getProperties2(physicalDevice, &props2);
+        caps.subgroupPropertiesKnown = true;
+        caps.subgroupSize = subgroup.subgroupSize;
+        caps.subgroupStages = subgroup.supportedStages;
+        caps.subgroupOperations = subgroup.supportedOperations;
+        if (sizeControlKnown) caps.minSubgroupSize = sizeControl.minSubgroupSize;
+    }
+    VkPhysicalDeviceFeatures features = {};
+    ivk->vkGetPhysicalDeviceFeatures(physicalDevice, &features);
+    caps.textureCompressionBC = features.textureCompressionBC == VK_TRUE;
+    VkFormatProperties formatProps = {};
+    ivk->vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_BC3_SRGB_BLOCK,
+                                             &formatProps);
+    caps.bc3SrgbFeatures = formatProps.optimalTilingFeatures;
+    formatProps = {};
+    ivk->vkGetPhysicalDeviceFormatProperties(physicalDevice, VK_FORMAT_R32G32B32A32_UINT,
+                                             &formatProps);
+    caps.rgba32uiFeatures = formatProps.optimalTilingFeatures;
+    // The output image as CompressedImageInfo::getOutputCreateInfo() makes it for a BC3 image
+    // with =2's guest usage. EXTENDED_USAGE needs Vulkan 1.1 (maintenance2) to be queried.
+    if (instanceApiVersion >= VK_API_VERSION_1_1 && props.apiVersion >= VK_API_VERSION_1_1) {
+        caps.bc3SrgbImage = ivk->vkGetPhysicalDeviceImageFormatProperties(
+                                physicalDevice, VK_FORMAT_BC3_SRGB_BLOCK, VK_IMAGE_TYPE_2D,
+                                VK_IMAGE_TILING_OPTIMAL,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+                                    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+                                &caps.bc3ImageProperties) == VK_SUCCESS;
+    }
+    return caps;
+}
+
 void VkEmulation::initFeatures(Features features) {
     std::lock_guard<std::mutex> lock(mMutex);
 
@@ -1762,6 +1828,47 @@ void VkEmulation::initFeatures(Features features) {
     mUseDeferredCommands = features.deferredCommands;
     mUseCreateResourcesWithRequirements = features.createResourceWithRequirements;
     mGuestRenderDoc = std::move(features.guestRenderDoc);
+    // Opt-in safe ASTC-to-BC3 mode. Unset, 0, or invalid selections use the original RGBA8
+    // path. Mode 2 requires GPU emulation, no snapshots, host formats/subgroups, and a working
+    // compute pipeline before reporting that BC3 is possible to the guest.
+    {
+        const AstcBc3Setting setting = astcBc3SettingFromEnv(
+            gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_BC3"));
+        // A host that cannot run astc_to_bc3.comp or hold its output would get wrong pictures
+        // or failed vkCreateImage calls, so it gets RGBA8 for all. Only probed for mode 2.
+        AstcBc3HostCaps caps = {};
+        auto hostMissing = [&]() -> std::string {
+            caps = queryAstcBc3HostCaps(
+                mIvk, mPhysicalDevice,
+                mInstanceSupportsGetPhysicalDeviceProperties2 ? mGetPhysicalDeviceProperties2Func
+                                                              : nullptr,
+                mVulkanApiVersionInUse, mDeviceInfo.physdevProps, mDeviceInfo.extensions);
+            const std::string missing = astcBc3MissingHostSupport(setting.mode, caps);
+            if (!missing.empty()) return missing;
+            GFXSTREAM_INFO(
+                "MAS: ASTC BC3 host check passed (subgroupSize=%u minSubgroupSize=%u "
+                "ops=0x%x BC3_SRGB=0x%x)",
+                caps.subgroupSize, caps.minSubgroupSize, caps.subgroupOperations,
+                caps.bc3SrgbFeatures);
+            if (!GpuDecompressionPipelineManager::astcBc3PipelineBuilds(mDvk, mDevice)) {
+                return "an AstcToBc3 compute pipeline that builds";
+            }
+            return "";
+        };
+        std::string blocker;
+        bool hostRefused = false;
+        const AstcBc3Mode mode = resolveAstcBc3Mode(
+            setting, mAstcLdrEmulationMode == AstcEmulationMode::Gpu,
+            mFeatures.VulkanSnapshots.enabled(), hostMissing, &blocker, &hostRefused);
+        GpuDecompressionPipelineManager::setAstcBc3Mode(mode, caps.bc3ImageProperties);
+        // The one line that says the mode and where it came from (problem reports go by it).
+        const std::string modeLine = astcBc3ModeLine(setting, mode, blocker);
+        if (astcBc3StatsEnabled() || hostRefused || setting.source == AstcBc3ModeSource::EnvUnknown) {
+            GFXSTREAM_WARNING("%s", modeLine.c_str());
+        } else {
+            GFXSTREAM_INFO("%s", modeLine.c_str());
+        }
+    }
     mEnableYcbcrEmulation = features.enableYcbcrEmulation;
     mGuestVulkanOnly = features.guestVulkanOnly;
     mUseDedicatedAllocations = features.useDedicatedAllocations;

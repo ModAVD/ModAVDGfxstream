@@ -30,6 +30,10 @@ namespace {
 // decompression first, before falling back to GPU decompression.
 static AstcDecoder activeAstcDecoder = AstcDecoder::NewRgb;
 
+// MAS local (ModAVD/ModAVD#254): which ASTC images are transcoded to BC3 instead.
+static AstcBc3Mode activeAstcBc3Mode = AstcBc3Mode::Off;
+static VkImageFormatProperties activeAstcBc3Limits = {};
+
 struct ShaderGroup {
     ShaderData shader1D;
     ShaderData shader2D;
@@ -60,7 +64,8 @@ DECLARE_SHADER_GROUP(Etc2RGBA8);
 #undef DECLARE_SHADER_GROUP
 
 // Returns the group of shaders that can decompress a given format, or null if none is found.
-const ShaderGroup* getShaderGroup(VkFormat format) {
+// `astcDecoder` picks the group for ASTC formats.
+const ShaderGroup* getShaderGroup(VkFormat format, AstcDecoder astcDecoder) {
     switch (format) {
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
         case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
@@ -90,7 +95,7 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
         case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
         case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
         case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
-            switch (activeAstcDecoder) {
+            switch (astcDecoder) {
                 case AstcDecoder::Old:
                     return &kShaderAstc;
                 case AstcDecoder::NewRgb:
@@ -98,6 +103,7 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
                 case AstcDecoder::NewBc3:
                     return &kShaderAstcToBc3;
             }
+            return nullptr;
         case VK_FORMAT_EAC_R11_SNORM_BLOCK:
             return &kShaderEacR11Snorm;
 
@@ -126,8 +132,10 @@ const ShaderGroup* getShaderGroup(VkFormat format) {
 }
 
 // Returns the shader that can decompress a given image format and type
-const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType) {
-    const ShaderGroup* group = getShaderGroup(format);
+const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType,
+                                         AstcDecoder astcDecoder) {
+    if (astcDecoder == AstcDecoder::NewBc3 && imageType != VK_IMAGE_TYPE_2D) return nullptr;
+    const ShaderGroup* group = getShaderGroup(format, astcDecoder);
     if (!group) return nullptr;
 
     switch (imageType) {
@@ -142,6 +150,8 @@ const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType)
     }
 }
 
+}  // namespace
+
 const char* string_AstcDecoder(AstcDecoder decoder) {
     switch (decoder) {
         case AstcDecoder::Old:
@@ -154,6 +164,7 @@ const char* string_AstcDecoder(AstcDecoder decoder) {
     return "Unknown";
 }
 
+namespace {
 VkExtent2D getAstcBlockSize(VkFormat format) {
     switch (format) {
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
@@ -230,10 +241,11 @@ struct AstcSpecConstants {
 // static
 std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
     VulkanDispatch* vk, VkDevice device, VkFormat compressedFormat,
-    VkImageType imageType, VkDescriptorSetLayout descriptorSetLayout,
+    VkImageType imageType, AstcDecoder astcDecoder, VkDescriptorSetLayout descriptorSetLayout,
     VkPipelineLayout pipelineLayout) {
-    auto pipeline = std::unique_ptr<GpuDecompressionPipeline>(new GpuDecompressionPipeline(
-        vk, device, compressedFormat, imageType, descriptorSetLayout, pipelineLayout));
+    auto pipeline = std::unique_ptr<GpuDecompressionPipeline>(
+        new GpuDecompressionPipeline(vk, device, compressedFormat, imageType, astcDecoder,
+                                     descriptorSetLayout, pipelineLayout));
     if (!pipeline->initialize()) {
         return nullptr;
     }
@@ -242,21 +254,24 @@ std::unique_ptr<GpuDecompressionPipeline> GpuDecompressionPipeline::create(
 
 GpuDecompressionPipeline::GpuDecompressionPipeline(VulkanDispatch* vk, VkDevice device,
                                                    VkFormat compressedFormat, VkImageType imageType,
+                                                   AstcDecoder astcDecoder,
                                                    VkDescriptorSetLayout descriptorSetLayout,
                                                    VkPipelineLayout pipelineLayout)
     : mVk(vk),
       mDevice(device),
       mCompressedFormat(compressedFormat),
       mImageType(imageType),
+      mAstcDecoder(astcDecoder),
       mDescriptorSetLayout(descriptorSetLayout),
       mPipelineLayout(pipelineLayout) {
     GFXSTREAM_INFO("Created GPU decompression pipeline for format %s %s. ASTC decoder: %s",
                    string_VkFormat(mCompressedFormat), string_VkImageType(imageType),
-                   string_AstcDecoder(activeAstcDecoder));
+                   isAstc(mCompressedFormat) ? string_AstcDecoder(mAstcDecoder) : "n/a");
 }
 
 bool GpuDecompressionPipeline::initialize() {
-    const ShaderData* shaderData = getDecompressionShader(mCompressedFormat, mImageType);
+    const ShaderData* shaderData =
+        getDecompressionShader(mCompressedFormat, mImageType, mAstcDecoder);
     if (!shaderData) {
         GFXSTREAM_WARNING("No decompression shader found for format %s and img type %s",
                           string_VkFormat(mCompressedFormat), string_VkImageType(mImageType));
@@ -353,22 +368,55 @@ GpuDecompressionPipeline::~GpuDecompressionPipeline() {
 void GpuDecompressionPipelineManager::setAstcDecoder(AstcDecoder value) {
     activeAstcDecoder = value;
 }
-AstcDecoder GpuDecompressionPipelineManager::astcDecoder() { return activeAstcDecoder; }
+
+// static
+void GpuDecompressionPipelineManager::setAstcBc3Mode(AstcBc3Mode mode,
+                                                       const VkImageFormatProperties& limits) {
+    activeAstcBc3Limits = limits;
+    activeAstcBc3Mode = mode;
+}
+
+// static
+AstcBc3Mode GpuDecompressionPipelineManager::astcBc3Mode() { return activeAstcBc3Mode; }
+
+// static
+AstcBc3Decision GpuDecompressionPipelineManager::astcBc3Decision(
+    const VkImageCreateInfo& createInfo) {
+    return decideAstcBc3(activeAstcBc3Mode, astcBc3ImageDesc(createInfo), &activeAstcBc3Limits);
+}
+
+// static
+AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decision& decision) {
+    if (decision.bc3) return AstcDecoder::NewBc3;
+    return activeAstcDecoder == AstcDecoder::NewBc3 ? AstcDecoder::NewRgb : activeAstcDecoder;
+}
+
+// static
+bool GpuDecompressionPipelineManager::astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device) {
+    if (!vk || device == VK_NULL_HANDLE) return false;
+    GpuDecompressionPipelineManager manager(vk, device);
+    // The safe mode only uses AstcToBc3_2D and the shared decompression layout.
+    const bool built = manager.get(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D,
+                                   AstcDecoder::NewBc3) != nullptr;
+    manager.clear();
+    return built;
+}
 
 GpuDecompressionPipelineManager::GpuDecompressionPipelineManager(VulkanDispatch* vk,
                                                                  VkDevice device)
     : mVk(vk), mDevice(device) {}
 
 GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compressedFormat,
-                                                               VkImageType imageType) {
-    if (!getDecompressionShader(compressedFormat, imageType)) {
+                                                               VkImageType imageType,
+                                                               AstcDecoder astcDecoder) {
+    if (!getDecompressionShader(compressedFormat, imageType, astcDecoder)) {
         return nullptr;
     }
 
     const PipelineKey key = {
         .format = compressedFormat,
         .imageType = imageType,
-        .astcDecoder = isAstc(compressedFormat) ? activeAstcDecoder : AstcDecoder::NewRgb,
+        .astcDecoder = isAstc(compressedFormat) ? astcDecoder : AstcDecoder::NewRgb,
     };
 
     auto& pipeline = mPipelines[key];
@@ -376,11 +424,12 @@ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compress
         VkDescriptorSetLayout descriptorSetLayout = getDescriptorSetLayout();
         if (descriptorSetLayout == VK_NULL_HANDLE) return nullptr;
 
-        VkPipelineLayout pipelineLayout = getPipelineLayout();
+        VkPipelineLayout pipelineLayout = getPipelineLayout(key.astcDecoder == AstcDecoder::NewBc3);
         if (pipelineLayout == VK_NULL_HANDLE) return nullptr;
 
         pipeline = GpuDecompressionPipeline::create(mVk, mDevice, compressedFormat, imageType,
-                                                    descriptorSetLayout, pipelineLayout);
+                                                    astcDecoder, descriptorSetLayout,
+                                                    pipelineLayout);
     }
     return pipeline.get();
 }
@@ -419,25 +468,27 @@ VkDescriptorSetLayout GpuDecompressionPipelineManager::getDescriptorSetLayout() 
     return mDescriptorSetLayout;
 }
 
-VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout() {
-    if (mPipelineLayout != VK_NULL_HANDLE) {
-        return mPipelineLayout;
-    }
+VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout(bool useBc3) {
+    auto& layout = useBc3 ? mBc3PipelineLayout : mPipelineLayout;
+    if (layout != VK_NULL_HANDLE) return layout;
 
+    // The safe BC3 shader alone consumes the mip width and height. Leave the stock layout
+    // unchanged for RGBA8 and for the ETC2 / EAC paths.
+    const VkPushConstantRange mipSizeRange = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipelineLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &mDescriptorSetLayout,
-        .pushConstantRangeCount = 0,
-        .pPushConstantRanges = nullptr,
+        .pushConstantRangeCount = useBc3 ? 1u : 0u,
+        .pPushConstantRanges = useBc3 ? &mipSizeRange : nullptr,
     };
     VkResult result =
-        mVk->vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &mPipelineLayout);
+        mVk->vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &layout);
     if (result != VK_SUCCESS) {
         GFXSTREAM_WARNING("GPU decompression: error calling vkCreatePipelineLayout: %d", result);
         return VK_NULL_HANDLE;
     }
-    return mPipelineLayout;
+    return layout;
 }
 
 void GpuDecompressionPipelineManager::clear() {
@@ -445,6 +496,10 @@ void GpuDecompressionPipelineManager::clear() {
     if (mVk && mDevice) {
         mVk->vkDestroyDescriptorSetLayout(mDevice, mDescriptorSetLayout, nullptr);
         mVk->vkDestroyPipelineLayout(mDevice, mPipelineLayout, nullptr);
+        if (mBc3PipelineLayout != VK_NULL_HANDLE) {
+            mVk->vkDestroyPipelineLayout(mDevice, mBc3PipelineLayout, nullptr);
+            mBc3PipelineLayout = VK_NULL_HANDLE;
+        }
 
         mDescriptorSetLayout = VK_NULL_HANDLE;
         mPipelineLayout = VK_NULL_HANDLE;
@@ -453,7 +508,7 @@ void GpuDecompressionPipelineManager::clear() {
 
 GpuDecompressionPipelineManager::~GpuDecompressionPipelineManager() {
     if (!mPipelines.empty() || mDescriptorSetLayout != VK_NULL_HANDLE ||
-        mPipelineLayout != VK_NULL_HANDLE) {
+        mPipelineLayout != VK_NULL_HANDLE || mBc3PipelineLayout != VK_NULL_HANDLE) {
         GFXSTREAM_WARNING(
             "Resource leak: GpuDecompressionPipelineManager is being destroyed but clear() wasn't"
             " called first");
