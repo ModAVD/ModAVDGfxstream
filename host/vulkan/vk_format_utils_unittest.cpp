@@ -20,6 +20,55 @@
 namespace gfxstream {
 namespace host {
 namespace vk {
+
+TEST(EmulatedCompressedFormatLimits, LegacyAndExtendedAgreeAndKeepImageTransfer) {
+    constexpr VkFormatFeatureFlags kSampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    constexpr VkFormatFeatureFlags kLinear = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    constexpr VkFormatFeatureFlags kStorage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    constexpr VkFormatFeatureFlags kDepth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    constexpr VkFormatFeatureFlags2 kTransfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+    constexpr VkFormatFeatureFlags2 kStorageHigh = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+    VkFormatProperties legacy = {kSampled | kStorage, kSampled | kLinear | kDepth,
+                                 kSampled | kStorage};
+    auto nested = legacy;
+    VkFormatProperties3 props3 = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+        .linearTilingFeatures = VkFormatFeatureFlags2(legacy.linearTilingFeatures) | kTransfer,
+        .optimalTilingFeatures = VkFormatFeatureFlags2(legacy.optimalTilingFeatures) | kTransfer,
+        .bufferFeatures = VkFormatFeatureFlags2(legacy.bufferFeatures) | kTransfer | kStorageHigh,
+    };
+
+    applyEmulatedCompressedFormatLimits(true, legacy);
+    applyEmulatedCompressedFormatLimits(true, nested, &props3);
+    EXPECT_EQ(legacy.linearTilingFeatures, kSampled);
+    EXPECT_EQ(legacy.optimalTilingFeatures, kSampled | kLinear);
+    EXPECT_EQ(legacy.bufferFeatures, kSampled);
+    EXPECT_EQ(nested.linearTilingFeatures, legacy.linearTilingFeatures);
+    EXPECT_EQ(nested.optimalTilingFeatures, legacy.optimalTilingFeatures);
+    EXPECT_EQ(nested.bufferFeatures, legacy.bufferFeatures);
+    EXPECT_EQ(props3.linearTilingFeatures, kSampled | kTransfer);
+    EXPECT_EQ(props3.optimalTilingFeatures, kSampled | kLinear | kTransfer);
+    EXPECT_EQ(props3.bufferFeatures, kSampled);
+}
+
+TEST(EmulatedCompressedFormatLimits, NativeFormatIsNotRestricted) {
+    constexpr auto kStorage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    constexpr auto kStorageHigh = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+    VkFormatProperties legacy = {kStorage, kStorage, kStorage};
+    VkFormatProperties3 extended = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+        .linearTilingFeatures = kStorageHigh,
+        .optimalTilingFeatures = kStorageHigh,
+        .bufferFeatures = kStorageHigh,
+    };
+    applyEmulatedCompressedFormatLimits(false, legacy, &extended);
+    EXPECT_EQ(legacy.linearTilingFeatures, kStorage);
+    EXPECT_EQ(legacy.optimalTilingFeatures, kStorage);
+    EXPECT_EQ(legacy.bufferFeatures, kStorage);
+    EXPECT_EQ(extended.linearTilingFeatures, kStorageHigh);
+    EXPECT_EQ(extended.optimalTilingFeatures, kStorageHigh);
+    EXPECT_EQ(extended.bufferFeatures, kStorageHigh);
+}
 namespace {
 
 using ::testing::AllOf;

@@ -37,6 +37,29 @@
 namespace gfxstream {
 namespace host {
 namespace vk {
+
+void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& props,
+                                         VkFormatProperties3* props3) {
+    if (!emulated) return;
+
+    constexpr VkFormatFeatureFlags kOrdinary = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    constexpr VkFormatFeatureFlags kOptimal = kOrdinary |
+                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    props.linearTilingFeatures &= kOrdinary;
+    props.optimalTilingFeatures &= kOptimal;
+    props.bufferFeatures &= kOrdinary;
+    if (props3) {
+        // Preserve the supported high bit for host image transfer on image tilings only.
+        constexpr VkFormatFeatureFlags2 kImageTransfer = VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+        props3->linearTilingFeatures &= kOrdinary | kImageTransfer;
+        props3->optimalTilingFeatures &= kOptimal | kImageTransfer;
+        props3->bufferFeatures &= kOrdinary;
+    }
+}
+
 namespace {
 
 struct FormatPlaneLayout {

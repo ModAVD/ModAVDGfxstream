@@ -13468,27 +13468,6 @@ class VkDecoderGlobalState::Impl {
                (isAstc(format) && needEmulatedAstc(physicalDevice, vk));
     }
 
-    static const VkFormatFeatureFlags kEmulatedTextureBufferFeatureMask =
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-
-    static const VkFormatFeatureFlags kEmulatedTextureOptimalTilingMask =
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-
-    void maskFormatPropertiesForEmulatedTextures(VkFormatProperties* pFormatProp) {
-        pFormatProp->linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
-        pFormatProp->optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
-        pFormatProp->bufferFeatures &= kEmulatedTextureBufferFeatureMask;
-    }
-
-    void maskFormatPropertiesForEmulatedTextures(VkFormatProperties2* pFormatProp) {
-        pFormatProp->formatProperties.linearTilingFeatures &= kEmulatedTextureBufferFeatureMask;
-        pFormatProp->formatProperties.optimalTilingFeatures &= kEmulatedTextureOptimalTilingMask;
-        pFormatProp->formatProperties.bufferFeatures &= kEmulatedTextureBufferFeatureMask;
-    }
-
     static const VkFormatFeatureFlags kSupportedFormatFeatureFlags =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
@@ -13602,15 +13581,16 @@ class VkDecoderGlobalState::Impl {
             getPhysicalDeviceFormatPropertiesFunc,
         VulkanDispatch* vk, VkPhysicalDevice physicalDevice, VkFormat format,
         VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
-        if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
-            getPhysicalDeviceFormatPropertiesFunc(
-                physicalDevice, CompressedImageInfo::getOutputFormat(format),
-                pFormatProperties);
-            maskFormatPropertiesForEmulatedTextures(pFormatProperties);
-            maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
-            return;
+        const bool emulated = isEmulatedCompressedTexture(format, physicalDevice, vk);
+        getPhysicalDeviceFormatPropertiesFunc(
+            physicalDevice, emulated ? CompressedImageInfo::getOutputFormat(format) : format,
+            pFormatProperties);
+        if constexpr (std::is_same_v<VkFormatProperties1or2, VkFormatProperties2>) {
+            applyEmulatedCompressedFormatLimits(emulated, pFormatProperties->formatProperties,
+                                                vk_find_struct<VkFormatProperties3>(pFormatProperties));
+        } else {
+            applyEmulatedCompressedFormatLimits(emulated, *pFormatProperties);
         }
-        getPhysicalDeviceFormatPropertiesFunc(physicalDevice, format, pFormatProperties);
         maskFormatPropertiesForUnsupportedExtensions(pFormatProperties);
     }
 

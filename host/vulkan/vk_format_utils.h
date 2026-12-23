@@ -26,6 +26,10 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
+// Restrict only emulated compressed formats; native formats keep their reported usage.
+void applyEmulatedCompressedFormatLimits(bool emulated, VkFormatProperties& properties,
+                                         VkFormatProperties3* properties3 = nullptr);
+
 // Header library that captures common patterns when working with
 // Vulkan formats:
 // - Macros to iterate over categories of formats
