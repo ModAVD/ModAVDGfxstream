@@ -33,6 +33,7 @@ namespace gfxstream {
 class RingStream final : public IOStream {
   public:
     RingStream(const AsgConsumerCreateInfo& info, size_t bufsize);
+    RingStream(const AsgConsumerCreateInfo& info, size_t bufsize, uint32_t awakeSpinUs);
     ~RingStream();
 
     int writeFully(const void* buf, size_t len) override;
@@ -85,6 +86,7 @@ class RingStream final : public IOStream {
     size_t mReadBufferLeft = 0;
 
     const size_t mInitialBufSize;
+    const uint32_t mAwakeSpinUs;
     uint32_t mBufSize = 0;
 
     // The number of times this RingStream should attempt reading

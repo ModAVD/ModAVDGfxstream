@@ -19,6 +19,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
+#include "gfxstream/host/asg_awake.h"
 
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/common/logging.h"
@@ -177,12 +184,16 @@ bool LoadAsgContext(Stream* stream, struct asg_context* context, uint32_t max_bu
 
 }  // namespace
 
-RingStream::RingStream(const AsgConsumerCreateInfo& info, size_t bufsize) :
+RingStream::RingStream(const AsgConsumerCreateInfo& info, size_t bufsize)
+    : RingStream(info, bufsize, host::asgAwakeSpinUs()) {}
+
+RingStream::RingStream(const AsgConsumerCreateInfo& info, size_t bufsize, uint32_t awakeSpinUs) :
     IOStream(bufsize),
     mContext(CreateContext(info)),
     mSavedRingConfig(*mContext.ring_config),
     mCallbacks(info.callbacks),
     mInitialBufSize(bufsize),
+    mAwakeSpinUs(awakeSpinUs),
     mBufSize(info.buffer_size) {}
 
 RingStream::~RingStream() = default;
@@ -284,7 +295,18 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     uint32_t spins = 0;
     bool inLargeXfer = true;
 
-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+    uint64_t awakeStartUs = 0;
+    uint32_t awakeSpins = 0;
+    auto publishState = [&](asg_host_state state) {
+        if (mAwakeSpinUs) {
+            __atomic_store_n(&mContext.to_host->state, static_cast<uint32_t>(state), __ATOMIC_RELEASE);
+        } else {
+            *mContext.host_state = state;
+        }
+    };
+    const auto activeState = mAwakeSpinUs ? ASG_HOST_STATE_RENDERING : ASG_HOST_STATE_CAN_CONSUME;
+
+    if (!mAwakeSpinUs || !mShouldExit.load(std::memory_order_acquire)) publishState(activeState);
 
     while (count < wanted) {
 
@@ -305,7 +327,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             break;
         }
 
-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+        if (!mAwakeSpinUs) publishState(activeState);
 
         if (mShouldExit.load(std::memory_order_acquire)) {
             mAbortedReadForSnapshot.store(false, std::memory_order_release);
@@ -323,6 +345,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
         auto ptrEnd = dst + wanted;
 
         if (ringAvailable) {
+            awakeSpins = 0;
             inLargeXfer = false;
             uint32_t transferMode =
                 mContext.ring_config->transfer_mode;
@@ -344,6 +367,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                     break;
             }
         } else if (ringLargeXferAvailable) {
+            awakeSpins = 0;
             type3Read(ringLargeXferAvailable,
                       &count, &current, ptrEnd);
             inLargeXfer = true;
@@ -359,7 +383,24 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 inLargeXfer = false;
             }
 
-            if (++spins < maxSpins) {
+            if (mAwakeSpinUs) {
+                if (!awakeSpins) awakeStartUs = gfxstream::base::getHighResTimeUs();
+                ++awakeSpins;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+                if (awakeSpins & 1023) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+#else
+                std::this_thread::yield();
+#endif
+                if ((awakeSpins & 31) ||
+                    gfxstream::base::getHighResTimeUs() - awakeStartUs < mAwakeSpinUs) {
+                    continue;
+                }
+                awakeSpins = 0;
+            } else if (++spins < maxSpins) {
                 ring_buffer_yield();
                 continue;
             } else {
@@ -377,19 +418,40 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             }
 
             ++mUnavailableReadCount;
-            if (mUnavailableReadCount >= kMaxUnavailableReads) {
-                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
+            if (mAwakeSpinUs || mUnavailableReadCount >= kMaxUnavailableReads) {
+                if (mAwakeSpinUs) {
+                    if (!host::asgMayBlockAfterPublishing(
+                            &mContext.to_host->state, ASG_HOST_STATE_NEED_NOTIFY, [&] {
+                                return ring_buffer_available_read(mContext.to_host, nullptr) ||
+                                       ring_buffer_available_read(
+                                           mContext.to_host_large_xfer.ring,
+                                           &mContext.to_host_large_xfer.view) ||
+                                       __atomic_load_n(&mContext.ring_config->transfer_size,
+                                                       __ATOMIC_SEQ_CST);
+                            })) {
+                        publishState(activeState);
+                        host::asgAwakeNoteRecheckHit();
+                        host::asgStatsMaybeLog();
+                        continue;
+                    }
+                } else {
+                    publishState(ASG_HOST_STATE_NEED_NOTIFY);
+                }
+                // Compare both modes with the same notification and sleep counters.
+                // With diagnostics off these helpers leave the original wait unchanged.
+                host::asgAwakeNoteSleep();
+                host::asgStatsMaybeLog();
 
                 bool sleeping = false;
                 do {
                     const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
                     switch (status) {
                         case AsgOnUnavailableReadStatus::kContinue: {
-                            *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+                            publishState(activeState);
                             break;
                         }
                         case AsgOnUnavailableReadStatus::kExit: {
-                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
+                            publishState(ASG_HOST_STATE_EXIT);
                             mShouldExit.store(true, std::memory_order_release);
                             break;
                         }
@@ -407,6 +469,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                         }
                     }
                 } while (sleeping);
+                if (mAwakeSpinUs && !mShouldExit.load(std::memory_order_acquire) &&
+                    !shouldAbortForSnapshot()) {
+                    publishState(activeState);
+                }
             }
             continue;
         }
@@ -416,7 +482,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     ++mXmits;
     mTotalRecv += count;
 
-    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
+    publishState(ASG_HOST_STATE_RENDERING);
     return (const unsigned char*)buf;
 }
 

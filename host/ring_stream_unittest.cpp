@@ -15,6 +15,7 @@
 #include "ring_stream.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include "gfxstream/host/address_space_device.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_graphics_types.h"
+#include "gfxstream/host/asg_awake.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/ring_buffer.h"
@@ -85,6 +87,85 @@ struct asg_context AttachGuestContext(char* ringStorage, char* auxBuffer, uint32
     ring_buffer_init_view_only(&ctx.from_host_large_xfer.view,
                                reinterpret_cast<uint8_t*>(auxBuffer), auxBufSize);
     return ctx;
+}
+
+TEST(RingStreamAwakeTest, PublishesNeedNotifyBeforeRecheckOfJustArrivedPacket) {
+    auto rb = std::make_unique<struct ring_buffer>();
+    ring_buffer_init(rb.get());
+    __atomic_store_n(&rb->state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELAXED);
+    const bool mayBlock = asgMayBlockAfterPublishing(&rb->state, ASG_HOST_STATE_NEED_NOTIFY, [&] {
+        EXPECT_EQ(__atomic_load_n(&rb->state, __ATOMIC_SEQ_CST), ASG_HOST_STATE_NEED_NOTIFY);
+        // Model the producer publishing bytes exactly at the pre-sleep recheck.
+        EXPECT_EQ(ring_buffer_advance_write(rb.get(), sizeof(asg_type1_xfer), 1), 1);
+        return ring_buffer_available_read(rb.get(), nullptr) != 0;
+    });
+    EXPECT_FALSE(mayBlock);
+}
+
+TEST(RingStreamAwakeTest, QueuedExitDuringSpinIsConsumedAndExitStaysPublished) {
+    std::vector<char> ring(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> aux(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    auto guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    bool consumedQueuedExit = false;
+    info.callbacks.onUnavailableRead = [&] {
+        EXPECT_EQ(__atomic_load_n(&guest.to_host->state, __ATOMIC_ACQUIRE),
+                  ASG_HOST_STATE_NEED_NOTIFY);
+        std::unique_lock lock(mutex);
+        consumedQueuedExit = cv.wait_for(lock, std::chrono::seconds(1), [&] { return stop; });
+        return AsgOnUnavailableReadStatus::kExit;
+    };
+    RingStream stream(info, 4096, 200000);
+    size_t read = 99;
+    std::thread consumer([&] {
+        char buf[64] = {};
+        read = stream.read(buf, sizeof(buf));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    bool sawSpin = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (__atomic_load_n(&guest.to_host->state, __ATOMIC_ACQUIRE) == ASG_HOST_STATE_RENDERING) {
+            sawSpin = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard lock(mutex);
+        stop = true;
+    }
+    cv.notify_one();
+    consumer.join();
+    EXPECT_TRUE(sawSpin);
+    EXPECT_TRUE(consumedQueuedExit);
+    EXPECT_EQ(read, 0u);
+    EXPECT_EQ(__atomic_load_n(&guest.to_host->state, __ATOMIC_ACQUIRE), ASG_HOST_STATE_EXIT);
+}
+
+TEST(RingStreamAwakeTest, ZeroSelectsOriginalWaitAndStateTransition) {
+    EXPECT_EQ(parseAsgAwakeSpinUs(nullptr), 200u);
+    EXPECT_EQ(parseAsgAwakeSpinUs("0"), 0u);
+    std::vector<char> ring(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> aux(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    auto guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
+    int waitCalls = 0;
+    info.callbacks.onUnavailableRead = [&] {
+        ++waitCalls;
+        EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_NEED_NOTIFY);
+        return AsgOnUnavailableReadStatus::kExit;
+    };
+    RingStream stream(info, 4096, parseAsgAwakeSpinUs("0"));
+    char buf[64] = {};
+    EXPECT_EQ(stream.read(buf, sizeof(buf)), 0u);
+    EXPECT_EQ(waitCalls, 1);
+    // Preserve the unmodified reader's last stored value in this control case.
+    EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_CAN_CONSUME);
 }
 
 void WriteSyntheticRingStreamSnapshot(MemStream* stream, uint32_t ioBufSize, uint32_t ioFree,

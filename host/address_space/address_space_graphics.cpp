@@ -14,17 +14,134 @@
 
 #include "gfxstream/host/address_space_graphics.h"
 
+#include <stdlib.h>
+
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "gfxstream/AlignedBuf.h"
 #include "gfxstream/host/address_space_device.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/asg_awake.h"
 #include "gfxstream/host/sub_allocator.h"
+#include "gfxstream/system/System.h"
 #include "render-utils/address_space_operations.h"
 
 namespace gfxstream {
 namespace host {
+
+// MAS local (ANDROID_EMU_ASG_AWAKE_SPIN_US, on by default / ANDROID_EMU_ASG_STATS),
+// see asg_awake.h.
+namespace {
+
+std::atomic<uint64_t> sAsgNotifyAvailableCount{0};
+std::atomic<uint64_t> sAsgAwakeSleepCount{0};
+std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
+
+constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
+
+bool asgStatsEnabled() {
+#if defined(_WIN32)
+    static const bool sEnabled =
+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_STATS") == "1";
+    return sEnabled;
+#else
+    return false;
+#endif
+}
+
+[[maybe_unused]] uint32_t readAsgAwakeSpinUs() {
+    const std::string value =
+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_ASG_AWAKE_SPIN_US");
+    bool invalid = false;
+    const uint32_t spinUs = parseAsgAwakeSpinUs(value.c_str(), &invalid);
+    // Next normally emits warnings but suppresses informational renderer logs.
+    // Make explicitly requested diagnostics visible without raising normal verbosity.
+    const LogLevel level = asgStatsEnabled() ? LogLevel::kWarning : LogLevel::kInfo;
+    if (invalid) {
+        GFXSTREAM_LOG_INNER(level, "asg-awake: ignoring ANDROID_EMU_ASG_AWAKE_SPIN_US=%s, "
+                          "spin_us=%u (default)",
+                          value.c_str(), spinUs);
+    } else if (value.empty()) {
+        GFXSTREAM_LOG_INNER(level, "asg-awake: spin_us=%u (default; ANDROID_EMU_ASG_AWAKE_SPIN_US=0 "
+                       "turns it off)",
+                       spinUs);
+    } else {
+        GFXSTREAM_LOG_INNER(level, "asg-awake: spin_us=%u (ANDROID_EMU_ASG_AWAKE_SPIN_US=%s)%s", spinUs,
+                       value.c_str(), spinUs ? "" : ", off");
+    }
+    return spinUs;
+}
+
+
+}  // namespace
+
+uint32_t asgAwakeSpinUs() {
+#if defined(_WIN32)
+    static const uint32_t sSpinUs = readAsgAwakeSpinUs();
+    return sSpinUs;
+#else
+    return 0;
+#endif
+}
+
+void asgAwakeNoteSleep() {
+    if (asgStatsEnabled()) sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgAwakeNoteRecheckHit() {
+    if (asgStatsEnabled()) sAsgAwakeRecheckHitCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgNoteNotifyAvailable() {
+    if (asgStatsEnabled()) sAsgNotifyAvailableCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void asgStatsMaybeLog() {
+    if (!asgStatsEnabled()) {
+        return;
+    }
+
+    static std::atomic<uint64_t> sLastLogUs{0};
+    static std::atomic<uint64_t> sLastPings{0};
+    static std::atomic<uint64_t> sLastSleeps{0};
+    static std::atomic<uint64_t> sLastRecheckHits{0};
+
+    const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
+    uint64_t lastUs = sLastLogUs.load(std::memory_order_relaxed);
+    if (lastUs == 0) {
+        // First call opens the first window.
+        sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed);
+        return;
+    }
+    if (nowUs - lastUs < kAsgStatsIntervalUs) {
+        return;
+    }
+    // Only the thread that moves the window forward prints.
+    if (!sLastLogUs.compare_exchange_strong(lastUs, nowUs, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const uint64_t pings = sAsgNotifyAvailableCount.load(std::memory_order_relaxed);
+    const uint64_t sleeps = sAsgAwakeSleepCount.load(std::memory_order_relaxed);
+    const uint64_t recheckHits = sAsgAwakeRecheckHitCount.load(std::memory_order_relaxed);
+    const uint64_t dPings = pings - sLastPings.exchange(pings, std::memory_order_relaxed);
+    const uint64_t dSleeps = sleeps - sLastSleeps.exchange(sleeps, std::memory_order_relaxed);
+    const uint64_t dRecheckHits =
+        recheckHits - sLastRecheckHits.exchange(recheckHits, std::memory_order_relaxed);
+    if (dPings == 0 && dSleeps == 0 && dRecheckHits == 0) {
+        return;
+    }
+
+    GFXSTREAM_WARNING("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
+                   "spin_us=%u",
+                   static_cast<unsigned long long>((nowUs - lastUs) / 1000),
+                   static_cast<unsigned long long>(dPings),
+                   static_cast<unsigned long long>(dSleeps),
+                   static_cast<unsigned long long>(dRecheckHits), asgAwakeSpinUs());
+}
 
 struct AllocationCreateInfo {
     bool virtioGpu;
@@ -681,11 +798,15 @@ void AddressSpaceGraphicsContext::perform(AddressSpaceDevicePingInfo* info) {
         break;
     }
     case ASG_NOTIFY_AVAILABLE:
+        // Count guest notifications even with spin disabled. Wake the consumer before
+        // formatting a diagnostic, so logging does not extend the wake-up path.
+        asgNoteNotifyAvailable();
         {
             std::lock_guard<std::mutex> lock(mConsumerStateMutex);
             mConsumerState.wakeupRequested = true;
             mConsumerStateCv.notify_one();
         }
+        asgStatsMaybeLog();
         info->metadata = 0;
         break;
     case ASG_GET_CONFIG:
