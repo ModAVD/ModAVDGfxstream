@@ -79,7 +79,8 @@ uint32_t FindReplacementCachedHostMemoryTypeIndex(
 
 EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
     const VkPhysicalDeviceMemoryProperties& hostMemoryProperties,
-    const uint32_t hostColorBufferMemoryTypeIndex, const gfxstream::host::FeatureSet& features) {
+    const uint32_t hostColorBufferMemoryTypeIndex, const gfxstream::host::FeatureSet& features,
+    bool hideRebar, VkPhysicalDeviceType deviceType) {
     // Start with the original host memory properties:
     mHostMemoryProperties = hostMemoryProperties;
     mGuestMemoryProperties = hostMemoryProperties;
@@ -133,6 +134,29 @@ EmulatedPhysicalDeviceMemoryProperties::EmulatedPhysicalDeviceMemoryProperties(
             } else {
                 mGuestMemoryProperties.memoryTypes[i].propertyFlags &=
                     ~(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            }
+        }
+    }
+
+    // Hide the host access to discrete GPU VRAM, not unified memory. Only do so if
+    // a separate non-device-local upload type survives the existing guest policy.
+    // The host table (including the cached-system-memory replacement) is unchanged.
+    if (hideRebar && deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        constexpr auto kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        constexpr auto kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        constexpr auto kUpload = kVisible | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr auto kHostAccess = kUpload | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        const auto* begin = mGuestMemoryProperties.memoryTypes;
+        const auto* end = begin + mGuestMemoryProperties.memoryTypeCount;
+        const bool hasSystemUploadType = std::any_of(begin, end, [](const VkMemoryType& type) {
+            return (type.propertyFlags & (kLocal | kUpload)) == kUpload;
+        });
+        if (hasSystemUploadType) {
+            for (uint32_t i = 0; i < mGuestMemoryProperties.memoryTypeCount; ++i) {
+                if ((mHostMemoryProperties.memoryTypes[i].propertyFlags & (kLocal | kVisible)) ==
+                    (kLocal | kVisible)) {
+                    mGuestMemoryProperties.memoryTypes[i].propertyFlags &= ~kHostAccess;
+                }
             }
         }
     }

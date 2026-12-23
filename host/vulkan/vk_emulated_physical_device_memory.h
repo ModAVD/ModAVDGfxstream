@@ -33,7 +33,10 @@ class EmulatedPhysicalDeviceMemoryProperties {
    public:
     EmulatedPhysicalDeviceMemoryProperties(const VkPhysicalDeviceMemoryProperties& host,
                                            uint32_t hostColorBufferMemoryTypeIndex,
-                                           const gfxstream::host::FeatureSet& features);
+                                           const gfxstream::host::FeatureSet& features,
+                                           bool hideRebar = false,
+                                           VkPhysicalDeviceType deviceType =
+                                               VK_PHYSICAL_DEVICE_TYPE_OTHER);
 
     struct HostMemoryInfo {
         uint32_t index;

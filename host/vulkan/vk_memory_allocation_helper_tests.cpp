@@ -225,6 +225,72 @@ class VkMemoryAllocationHelperTest : public Test {
     VkMemoryAllocationInputs mAllocInputs;
 };
 
+TEST(VkRebarMemoryPropertiesTest, PreservesUsableUploadTypesAndHostMappings) {
+    constexpr auto L = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr auto V = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr auto C = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr auto K = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr auto A = VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD;
+    constexpr auto D = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    constexpr auto I = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    using Flags = std::vector<VkMemoryPropertyFlags>;
+    struct Case {
+        const char* name;
+        VkPhysicalDeviceType gpu;
+        Flags host, guest;
+        std::vector<uint32_t> heap, mapping;
+    };
+    const Case cases[] = {
+        {"NVIDIA ReBAR", D, {L, L|V|C, V|C, V|C|K}, {L, L, V|C, V|C|K},
+         {0, 0, 1, 1}, {0, 1, 3, 3}},
+        {"NVIDIA no ReBAR", D, {L, V|C, V|C|K}, {L, V|C, V|C|K},
+         {0, 1, 1}, {0, 2, 2}},
+        {"AMD discrete", D, {L, L|V|C, V|C, V|C|K, V|C|K|A},
+         {L, L, V|C, V|C|K, V|C|K}, {0, 0, 1, 1, 1}, {0, 1, 3, 3, 4}},
+        {"iGPU UMA", I, {L|V|C, L|V|C|K}, {L|V|C, L|V|C|K},
+         {0, 0}, {0, 1}},
+        {"discrete without a separate coherent upload type", D, {L, L|V|C|K, V},
+         {L, L|V|C|K, V}, {0, 0, 1}, {0, 1, 2}},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        VkPhysicalDeviceMemoryProperties host = {};
+        host.memoryTypeCount = static_cast<uint32_t>(c.host.size());
+        host.memoryHeapCount = c.gpu == I ? 1 : 2;
+        host.memoryHeaps[0] = {128ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        host.memoryHeaps[1] = {256ull << 20, 0};
+        for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
+            host.memoryTypes[i] = {c.host[i], c.heap[i]};
+        }
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanAllocateUncachedHostVisibleAsCached.setEnabled(true);
+        for (bool blobs : {false, true}) {
+            features.ExternalBlob.setEnabled(blobs);
+            EmulatedPhysicalDeviceMemoryProperties helper(host, 0, features, true, c.gpu);
+            const auto& guest = helper.getGuestMemoryProperties();
+            ASSERT_EQ(guest.memoryTypeCount, host.memoryTypeCount);
+            ASSERT_EQ(guest.memoryHeapCount, host.memoryHeapCount);
+            for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
+                SCOPED_TRACE(i);
+                EXPECT_EQ(guest.memoryTypes[i].propertyFlags, c.guest[i]);
+                EXPECT_EQ(guest.memoryTypes[i].heapIndex, c.heap[i]);
+                const auto actual = helper.getHostMemoryInfoFromGuestMemoryTypeIndex(i);
+                ASSERT_TRUE(actual);
+                EXPECT_EQ(actual->index, blobs ? i : c.mapping[i]);
+                EXPECT_EQ(actual->memoryType.propertyFlags, c.host[actual->index]);
+            }
+        }
+
+        EmulatedPhysicalDeviceMemoryProperties disabled(host, 0, features, false, c.gpu);
+        for (uint32_t i = 0; i < host.memoryTypeCount; ++i) {
+            EXPECT_EQ(disabled.getGuestMemoryProperties().memoryTypes[i].propertyFlags,
+                      c.host[i] & ~A);
+        }
+    }
+}
+
 TEST_F(VkMemoryAllocationHelperTest, DriverAllocatedDeviceLocalMemory) {
     const VkMemoryAllocateInfo allocInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,

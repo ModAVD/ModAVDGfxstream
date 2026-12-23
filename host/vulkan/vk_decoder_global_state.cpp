@@ -73,6 +73,10 @@
 #include "vk_emulated_physical_device_memory.h"
 #include "vk_emulated_physical_device_queue.h"
 #include "vk_format_utils.h"
+
+#if defined(_WIN32)
+#include "gfxstream/system/System.h"
+#endif
 #include "vk_memory_allocation_helper.h"
 #include "vk_utils.h"
 #include "vulkan_boxed_handles.h"
@@ -1925,12 +1929,16 @@ class VkDecoderGlobalState::Impl {
             VkPhysicalDeviceMemoryProperties hostMemoryProperties;
             vk->vkGetPhysicalDeviceMemoryProperties(physicalDevice, &hostMemoryProperties);
 
+            bool hideRebar = false;
+#if defined(_WIN32)
+            hideRebar = gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_HIDE_REBAR") == "1";
+#endif
             physdevInfo.memoryPropertiesHelper =
                 std::make_unique<EmulatedPhysicalDeviceMemoryProperties>(
                     hostMemoryProperties,
                     m_vkEmulation->getRepresentativeColorBufferMemoryTypeInfo()
                         .hostMemoryTypeIndex,
-                    getFeatures());
+                    getFeatures(), hideRebar, physdevInfo.props.deviceType);
 
             std::vector<VkQueueFamilyProperties> queueFamilyProperties;
             uint32_t queueFamilyPropCount = 0;
