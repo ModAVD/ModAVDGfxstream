@@ -172,6 +172,12 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
                                    uint64_t num_params);
 
 VG_EXPORT void stream_renderer_teardown(void);
+// Instance-owned dedicated privileged present ports, fixed role 1=SF,2=HWC.
+VG_EXPORT void* stream_renderer_modavd_present_open(uint32_t role);
+VG_EXPORT int stream_renderer_modavd_present_request(void* endpoint,const void* bytes,uint32_t len,
+                                                      void* reply,uint32_t capacity);
+VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint);
+
 
 VG_EXPORT int stream_renderer_resource_create(struct stream_renderer_resource_create_args* args,
                                               struct iovec* iov, uint32_t num_iovs);

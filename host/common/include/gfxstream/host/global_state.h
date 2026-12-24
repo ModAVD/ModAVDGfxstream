@@ -19,6 +19,7 @@
 
 #include "gfxstream/CancelableFuture.h"
 #include "gfxstream/host/color_buffer_interface.h"
+#include "gfxstream/host/explicit_render_present_observer.h"
 #include "gfxstream/host/process_resources.h"
 #include "gfxstream/synchronization/Lock.h"
 
@@ -30,6 +31,7 @@ class GlobalState {
     virtual ~GlobalState() = default;
 
     virtual IColorBufferRef findColorBuffer(uint32_t colorBufferHandle) = 0;
+    virtual std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const { return {}; }
     virtual void openColorBufferByWindow(uint32_t colorBufferHandle) = 0;
     virtual bool closeColorBufferByWindow(uint32_t colorBufferHandle) = 0;
     virtual uint32_t genHandleLocked() = 0;

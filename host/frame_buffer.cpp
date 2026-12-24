@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <iomanip>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,6 +67,16 @@
 #include "render-utils/MediaNative.h"
 #include "render-utils/snapshot_operations.h"
 #include "render_thread_info.h"
+#include "gfxstream/host/explicit_render_present_observer.h"
+#include "explicit_render_present_service.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 #include "sync_thread.h"
 #include "vulkan/color_buffer_vk.h"
 #include "vulkan/display_vk.h"
@@ -583,6 +594,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void onLastColorBufferRef(uint32_t handle);
 
     IColorBufferRef findColorBuffer(HandleType p_colorbuffer) override;
+    std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const override {
+        return m_framebuffer ? m_framebuffer->explicitRenderPresentObserver() : nullptr;
+    }
+
     void openColorBufferByWindow(uint32_t colorBufferHandle) override;
     bool closeColorBufferByWindow(uint32_t colorBufferHandle) override;
     uint32_t genHandleLocked() override;
@@ -3060,6 +3075,16 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
 #endif
 
     //
+    // Observe the actual posted resource, not a screenshot timestamp, and
+    // never synthesize a new present token for a repaint.
+    if (!repaint && effectiveDisplayId.has_value() && *effectiveDisplayId == 0) {
+        if (auto* fb = FrameBuffer::getFB()) {
+            if (auto observer = fb->explicitRenderPresentObserver()) {
+                observer->posted({colorBuffer, 0});
+            }
+        }
+    }
+
     // Send framebuffer (without FPS overlay) to callback.
     // Note: The classic emulator (CONFIG_AEMU) presents via m_subWin (PostWorker)
     // and serves gRPC screenshots via getScreenshot(), leaving m_onPost empty
@@ -3689,6 +3714,41 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
 }
 
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
+    // Snapshot immutable actual compose objects before the real GPU work.
+    // The observer checks independently authenticated HWC connection identity;
+    // this normal render-control connection identity alone is not authority.
+    std::shared_ptr<ExplicitRenderPresentObserver> inputObserver;
+    ExplicitComposeObservation inputCompose;
+    if (auto* fb = FrameBuffer::getFB()) inputObserver = fb->explicitRenderPresentObserver();
+    if (inputObserver && buffer && bufferSize == sizeof(ComposeDevice_v2) + sizeof(ComposeLayer)) {
+        const auto* p = static_cast<const ComposeDevice_v2*>(buffer);
+        if (p->version == 2 && p->displayId == 0 && p->numLayers == 1) {
+            const auto& l = p->layer[0];
+            auto source = findColorBuffer(l.cbHandle);
+            auto target = findColorBuffer(p->targetHandle);
+            if (source && target && source != target &&
+                source->getWidth() == target->getWidth() &&
+                source->getHeight() == target->getHeight() &&
+                source->getWidth() <= 4096 && source->getHeight() <= 4096 &&
+                l.composeMode == HWC2_COMPOSITION_DEVICE &&
+                l.blendMode == HWC2_BLEND_MODE_NONE && l.alpha == 1.0f &&
+                l.transform == HWC_TRANSFORM_NONE && l.displayFrame.left == 0 &&
+                l.displayFrame.top == 0 &&
+                l.displayFrame.right == static_cast<int>(source->getWidth()) &&
+                l.displayFrame.bottom == static_cast<int>(source->getHeight()) &&
+                l.crop.left == 0.f && l.crop.top == 0.f &&
+                l.crop.right == static_cast<float>(source->getWidth()) &&
+                l.crop.bottom == static_cast<float>(source->getHeight())) {
+                if (auto* ti = RenderThreadInfo::get()) {
+                    inputCompose.connection = ti->presentConnectionIdentity();
+                }
+                inputCompose.source = std::move(source);
+                inputCompose.target = std::move(target);
+                inputCompose.width = inputCompose.source->getWidth();
+                inputCompose.height = inputCompose.source->getHeight();
+            }
+        }
+    }
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
     auto composeRes =
@@ -3697,12 +3757,17 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
             promise.set_value();
         });
     if (!composeRes.Succeeded()) {
+        if (inputObserver) inputObserver->composed({});
         return false;
     }
 
     if (composeRes.CallbackScheduledOrFired()) {
         completeFuture.wait();
     }
+
+    // Actual compose callback completed, including GPU wait. An unknown,
+    // unsuccessful, or transformed composition is not a valid MFI1 input.
+    if (inputObserver) inputObserver->composed(inputCompose);
 
     // Posting after compose is needed when the host presents composed frames
     // via a subwindow (m_subWin), a registered post callback (m_onPost, used by
@@ -5312,6 +5377,142 @@ void FrameBuffer::finalize() {
 
 /*static*/
 FrameBuffer* FrameBuffer::getFB() { return sFrameBuffer; }
+
+namespace present_input {
+namespace {
+struct Endpoint {uintptr_t id=0;bool hello=false;};
+std::mutex serviceLock;
+std::array<Endpoint,2> endpoints;
+uintptr_t nextEndpoint=1;
+std::shared_ptr<PresentBroker> installedBroker;
+bool transportReady=false;
+bool configuredLocked() { return transportReady && installedBroker && endpoints[0].id && endpoints[1].id; }
+bool readyLocked() {return configuredLocked() && endpoints[0].hello && endpoints[1].hello;}
+}
+bool installProductionPresentBroker(std::shared_ptr<PresentBroker> broker) {
+    if (!broker) return false;
+    auto* fb=FrameBuffer::getFB();
+    if (!fb) return false;
+    std::lock_guard<std::mutex> lock(serviceLock);
+    // Replacement is not permitted while old leases may still be owned.
+    if (installedBroker && installedBroker!=broker) return false;
+    installedBroker=std::move(broker);
+    fb->setExplicitRenderPresentObserver(installedBroker);
+    return true;
+}
+std::shared_ptr<PresentBroker> currentProductionPresentBroker() {
+    std::lock_guard<std::mutex> lock(serviceLock);
+    return installedBroker;
+}
+bool productionPresentReady() {
+    std::lock_guard<std::mutex> lock(serviceLock);
+    return readyLocked();
+}
+bool productionPresentConfigured() {
+    std::lock_guard<std::mutex> lock(serviceLock);
+    return configuredLocked();
+}
+void setProductionPresentTransportReady(bool ready) {
+    std::lock_guard<std::mutex> lock(serviceLock);
+    transportReady=ready&&bool(installedBroker);
+    if(!transportReady&&installedBroker)installedBroker->invalidatePresent();
+}
+
+void* openProductionPresentPort(uint32_t role) {
+    if (role<1 || role>2) return nullptr;
+    std::lock_guard<std::mutex> lock(serviceLock);
+    auto& slot=endpoints[role-1];
+    if (slot.id||!nextEndpoint||nextEndpoint==UINTPTR_MAX) return nullptr;
+    slot={nextEndpoint++,false};
+    // Opaque monotonically unique host token; never dereferenced and never
+    // reused, so stale QEMU request/close cannot become a UAF.
+    return reinterpret_cast<void*>(slot.id);
+}
+void closeProductionPresentPort(void* endpoint) {
+    if (!endpoint) return;
+    std::lock_guard<std::mutex> lock(serviceLock);
+    for (auto& p:endpoints) if (p.id==reinterpret_cast<uintptr_t>(endpoint)) {
+        p={};
+        if (installedBroker) installedBroker->invalidatePresent();
+        return;
+    }
+}
+bool productionPresentNonce(uint64_t& lo,uint64_t& hi) noexcept {
+#ifdef _WIN32
+    // Load only the audited system CSPRNG, not a side-loaded DLL. No token
+    // contents are logged, and no deterministic fallback is allowed.
+    using RandomFn=NTSTATUS (WINAPI*)(BCRYPT_ALG_HANDLE,PUCHAR,ULONG,ULONG);
+    static const HMODULE bcrypt=LoadLibraryExW(L"bcrypt.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const auto random=bcrypt?reinterpret_cast<RandomFn>(GetProcAddress(bcrypt,"BCryptGenRandom")):nullptr;
+    uint64_t words[2]{};
+    if (!random || random(nullptr,reinterpret_cast<PUCHAR>(words),sizeof(words),
+                          BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0 || !words[0]||!words[1])return false;
+    lo=words[0];hi=words[1];return true;
+#else
+    (void)lo;(void)hi;return false;
+#endif
+}
+int requestProductionPresentPort(void* endpoint,const void* bytes,uint32_t len,
+                                 void* reply,uint32_t capacity) {
+    Packet p;
+    if (!endpoint || !readPacket(static_cast<const uint8_t*>(bytes),len,p)) return -1;
+    Port role;
+    size_t roleIndex=0;
+    const auto op=static_cast<Op>(p.opcode);
+    const auto endpointId=reinterpret_cast<uintptr_t>(endpoint);
+    std::shared_ptr<PresentBroker> broker;
+    {
+        std::lock_guard<std::mutex> lock(serviceLock);
+        if (!configuredLocked()) return -1;
+        if (endpoints[0].id==endpointId) role=Port::SurfaceFlinger;
+        else if (endpoints[1].id==endpointId){role=Port::Composer;roleIndex=1;}
+        else return -1;
+        if(op!=Op::Hello && !endpoints[roleIndex].hello)return -1;
+        broker=installedBroker;
+    }
+    if (!validRequest(role,p)) return -1;
+    // Check reply capacity BEFORE mutating reservation state.
+    const bool needsReply=op==Op::Hello||op==Op::SfReserve||op==Op::HwcQuery;
+    if (needsReply && (!reply||capacity<kBytes)) return -1;
+    IColorBufferRef source,target;
+    uint64_t nonceLo=0,nonceHi=0;
+    if (op==Op::HwcQuery) {
+        auto* fb=FrameBuffer::getFB();
+        if (!fb) return -1;
+        source=fb->findColorBuffer(p.layerCb);
+        target=fb->findColorBuffer(p.targetCb);
+        if (!source||!target||!productionPresentNonce(nonceLo,nonceHi)) {
+            source.reset();target.reset();nonceLo=nonceHi=0;
+        }
+    }
+    auto result=broker->request(role,p,source,target,nonceLo,nonceHi);
+    if (!result) {
+        if(!needsReply)return 0;
+        // Valid noneligible reserve/query is ordinary fall back, not a
+        // broken wire. Return a negative ACK without closing either port.
+        if(op==Op::Hello)return -1;
+        Packet negative=p;negative.flags=0;negative.opcode=uint16_t(p.opcode|0x8000);result=negative;
+    }
+    if(op==Op::Hello){
+        std::lock_guard<std::mutex> lock(serviceLock);
+        if(endpoints[roleIndex].id!=endpointId||broker!=installedBroker)return -1;
+        endpoints[roleIndex].hello=true;
+    }
+    const auto wire=writePacket(*result);
+    std::memcpy(reply,wire.data(),wire.size());
+    return static_cast<int>(wire.size());
+}
+} // namespace present_input
+
+
+void FrameBuffer::setExplicitRenderPresentObserver(
+        std::shared_ptr<ExplicitRenderPresentObserver> observer) {
+    std::atomic_store(&mExplicitRenderPresentObserver,std::move(observer));
+}
+std::shared_ptr<ExplicitRenderPresentObserver> FrameBuffer::explicitRenderPresentObserver() const {
+    return std::atomic_load(&mExplicitRenderPresentObserver);
+}
+
 
 GlobalState* FrameBuffer::getGlobalState() { return mImpl.get(); }
 

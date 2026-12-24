@@ -65,6 +65,7 @@ struct RenderOpt;
 namespace host {
 
 class GlobalState;
+class ExplicitRenderPresentObserver;
 
 // The FrameBuffer class holds the global state of the emulation library on
 // top of the underlying EGL/GLES implementation. It should probably be
@@ -612,12 +613,18 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
 
     void applyScreenshotBackground(const int width, const int height, const int numChannels,
                                    uint8_t* pixelDataInOut);
+    // Internal instance controller registration. A null observer leaves the
+    // existing display path untouched. Not guest-accessible.
+    void setExplicitRenderPresentObserver(std::shared_ptr<ExplicitRenderPresentObserver>);
+    std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const;
+
 
    private:
     FrameBuffer() = default;
 
     class Impl;
     std::unique_ptr<Impl> mImpl;
+    std::shared_ptr<ExplicitRenderPresentObserver> mExplicitRenderPresentObserver;
 };
 
 }  // namespace host

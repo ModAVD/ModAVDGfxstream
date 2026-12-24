@@ -34,6 +34,7 @@
 #endif
 
 #include "frame_buffer.h"
+#include "explicit_render_present_service.h"
 #include "gfxstream/host/address_space_operations.h"
 #include "gfxstream/host/framework_formats.h"
 #include "vulkan/vk_common_operations.h"
@@ -618,6 +619,7 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             memset(capset, 0, sizeof(*capset));
 
             capset->protocolVersion = 1;
+            capset->modavdExplicitRenderInputVersion = present_input::productionPresentReady() ? 1u : 0u;
 #ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
             // Advertise only when the exact owned host launcher has
             // authenticated and bound its inherited private renderer endpoint.

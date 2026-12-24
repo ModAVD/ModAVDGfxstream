@@ -72,3 +72,5 @@ GL_ENTRY(int, rcGetDisplayColorTransform, uint32_t displayId, mat4x4_ptr outColo
 GL_ENTRY(int, rcSetDisplayColorTransform, uint32_t displayId, const mat4x4_ptr colorTransformMatrix);
 GL_ENTRY(int, rcSetDisplayPowerMode, uint32_t displayId, uint32_t mode);
 GL_ENTRY(int, rcGetDisplayPowerMode, uint32_t displayId, uint32_t* mode);
+
+GL_ENTRY(void, rcModavdBindPresentMpr2, uint64_t serial, uint64_t nonceLo, uint64_t nonceHi);

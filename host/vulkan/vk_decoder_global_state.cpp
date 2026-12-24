@@ -9668,9 +9668,23 @@ class VkDecoderGlobalState::Impl {
                 semaphoreInfo.onQueueSubmissionWait();
             }
         }
-        return anbInfo->on_vkQueueSignalReleaseImageANDROID(
+        const auto result = anbInfo->on_vkQueueSignalReleaseImageANDROID(
             m_vkEmulation, vk, queueInfo->queueFamilyIndex, queue, queueInfo->queueMutex.get(),
             waitSemaphoreCount, pWaitSemaphores, pNativeFenceFd);
+        if (result == VK_SUCCESS && imageInfo->device == queueInfo->device &&
+            anbInfo->isUsingNativeImage()) {
+            if (auto* global = m_vkEmulation->getGlobalState()) {
+                if (auto observer = global->explicitRenderPresentObserver()) {
+                    auto* deviceInfo = gfxstream::base::find(mDeviceInfo, queueInfo->device);
+                    if (deviceInfo) {
+                        auto cb = global->findColorBuffer(anbInfo->getColorBufferHandle());
+                        if (cb) observer->released({deviceInfo->boxed.toRaw(), queueInfo->boxed.toRaw(),
+                                                   imageInfo->boxed.toRaw(), std::move(cb)});
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     void on_vkTraceAsyncGOOGLE(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle, uint64_t id) {

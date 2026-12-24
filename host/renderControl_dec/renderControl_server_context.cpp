@@ -98,6 +98,7 @@ int renderControl_server_context_t::initDispatchByName(void *(*getProc)(const ch
 	rcSetDisplayColorTransform = (rcSetDisplayColorTransform_server_proc_t) getProc("rcSetDisplayColorTransform", userData);
 	rcSetDisplayPowerMode = (rcSetDisplayPowerMode_server_proc_t) getProc("rcSetDisplayPowerMode", userData);
 	rcGetDisplayPowerMode = (rcGetDisplayPowerMode_server_proc_t) getProc("rcGetDisplayPowerMode", userData);
+	rcModavdBindPresentMpr2 = (rcModavdBindPresentMpr2_server_proc_t) getProc("rcModavdBindPresentMpr2", userData);
 	return 0;
 }
 

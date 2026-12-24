@@ -137,6 +137,7 @@ struct vulkanCapset {
     // Word 30. This is a private owned-fixture transport version, NOT
     // a game or a general render-metadata capability. Zero is unsupported.
     uint32_t modavdOwnedQaMetadataVersion;
+    uint32_t modavdExplicitRenderInputVersion; // word 31, zero until full authenticated production pipeline
 };
 
 struct glesCapset {

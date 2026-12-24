@@ -94,6 +94,9 @@ cc_library(
     hdrs = [
         "color_buffer.h",
         "frame_buffer.h",
+        "explicit_render_present_wire.h",
+        "explicit_render_present_broker.h",
+        "explicit_render_present_service.h",
         "read_buffer.h",
         "render_channel_impl.h",
         "render_control.h",

@@ -4658,6 +4658,24 @@ size_t renderControl_decoder_context_t::decode(void *buf, size_t len, IOStream *
 			gfxstream::base::endTrace();
 			break;
 		}
+        case OP_rcModavdBindPresentMpr2: {
+            // Private nonce must never enter generated call logging or a
+            // snapshot. Exact fixed packet, normal RC checksum, no reply.
+            constexpr size_t bodyEnd=32;
+            if (packetLen != bodyEnd + (useChecksum?checksumSize:0)) {
+                if (onInvalidParam) onInvalidParam(this,"OP_rcModavdBindPresentMpr2");
+                break;
+            }
+            if (useChecksum) {
+                ChecksumCalculatorThreadInfo::validOrDie(checksumCalc,ptr,bodyEnd,
+                    ptr+bodyEnd,checksumSize,"present bind checksum failure");
+            }
+            const auto serial=Unpack<uint64_t,uint64_t>(ptr+8);
+            const auto lo=Unpack<uint64_t,uint64_t>(ptr+16);
+            const auto hi=Unpack<uint64_t,uint64_t>(ptr+24);
+            if (rcModavdBindPresentMpr2) rcModavdBindPresentMpr2(serial,lo,hi);
+            break;
+        }
 		default:
 			return ptr - (unsigned char*)buf;
 		} //switch

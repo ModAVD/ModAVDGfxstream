@@ -61,6 +61,13 @@ struct RenderThreadInfo {
 
     void setPuid(uint64_t puid);
     uint64_t getPuid() const { return m_puid; };
+    // Host-minted per actual graphics connection lifetime. Never derived
+    // from guest PUID, process name, or a guest-supplied pointer.
+    const std::shared_ptr<const void>& presentConnectionIdentity() const {
+        return m_presentConnectionIdentity;
+    }
+    const std::shared_ptr<const void> m_presentConnectionIdentity=std::make_shared<const uint8_t>(0);
+
     void setProcessResources(std::shared_ptr<const ProcessResources> processResources);
     std::shared_ptr<const ProcessResources> getProcessResources() const {
         return m_processResources;

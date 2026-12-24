@@ -24,6 +24,7 @@
 #include <memory>
 
 #include "frame_buffer.h"
+#include "explicit_render_present_service.h"
 #include "host/gl/gles_version_detector.h"
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
@@ -510,6 +511,11 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
         glStr += kHostCompositionV2;
         glStr += " ";
     }
+    // This is an actual negotiated feature, not an experimental flag.
+    if (name == GL_EXTENSIONS && present_input::productionPresentConfigured()) {
+        glStr += "ANDROID_EMU_modavd_present_mpr2 ";
+    }
+
 
     if (vulkanEnabled && name == GL_EXTENSIONS) {
         glStr += kVulkanFeatureStr;
@@ -1677,6 +1683,15 @@ static int rcGetHostExtensionsString(uint32_t bufferSize, void* buffer) {
     return rcGetGLString(GL_EXTENSIONS, buffer, bufferSize);
 }
 
+static void rcModavdBindPresentMpr2(uint64_t serial,uint64_t nonceLo,uint64_t nonceHi) {
+    if (!present_input::productionPresentReady()) return;
+    auto* thread=RenderThreadInfo::get();
+    auto broker=present_input::currentProductionPresentBroker();
+    if (thread && broker) {
+        broker->bindHwcConnection(serial,nonceLo,nonceHi,thread->presentConnectionIdentity());
+    }
+}
+
 void initRenderControlContext(renderControl_decoder_context_t *dec)
 {
     dec->rcGetRendererVersion = rcGetRendererVersion;
@@ -1753,6 +1768,7 @@ void initRenderControlContext(renderControl_decoder_context_t *dec)
     dec->rcGetHostExtensionsString = rcGetHostExtensionsString;
     dec->rcSetDisplayPowerMode = rcSetDisplayPowerMode;
     dec->rcGetDisplayPowerMode = rcGetDisplayPowerMode;
+    dec->rcModavdBindPresentMpr2 = rcModavdBindPresentMpr2;
 }
 
 }  // namespace host

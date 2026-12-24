@@ -98,6 +98,7 @@ struct renderControl_server_context_t {
 	rcSetDisplayColorTransform_server_proc_t rcSetDisplayColorTransform;
 	rcSetDisplayPowerMode_server_proc_t rcSetDisplayPowerMode;
 	rcGetDisplayPowerMode_server_proc_t rcGetDisplayPowerMode;
+	rcModavdBindPresentMpr2_server_proc_t rcModavdBindPresentMpr2;
 	virtual ~renderControl_server_context_t() {}
 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
 };

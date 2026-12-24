@@ -22,6 +22,8 @@ extern "C" {
 #include <string_view>
 
 #include "frame_buffer.h"
+#include "explicit_render_present_service.h"
+
 #include "gfxstream/strings.h"
 #include "gfxstream/common/build_info.h"
 #include "gfxstream/common/logging.h"
@@ -938,6 +940,20 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
                                               int32_t fb_height) {
     sFrontend()->setupWindow(native_window_handle, window_x, window_y, window_width,
                                window_height, fb_width, fb_height);
+}
+
+// The QEMU instance attaches the two fixed privileged virtio-serial ports
+// to these host-only opaque endpoints. An app graphics stream cannot call
+// these C APIs or supply the port role.
+VG_EXPORT void* stream_renderer_modavd_present_open(uint32_t role) {
+    return gfxstream::host::present_input::openProductionPresentPort(role);
+}
+VG_EXPORT int stream_renderer_modavd_present_request(void* endpoint,const void* bytes,uint32_t len,
+                                                      void* reply,uint32_t capacity) {
+    return gfxstream::host::present_input::requestProductionPresentPort(endpoint,bytes,len,reply,capacity);
+}
+VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint) {
+    gfxstream::host::present_input::closeProductionPresentPort(endpoint);
 }
 
 VG_EXPORT void stream_renderer_teardown() {
