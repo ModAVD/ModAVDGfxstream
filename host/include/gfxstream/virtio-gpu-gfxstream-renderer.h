@@ -177,6 +177,11 @@ VG_EXPORT void* stream_renderer_modavd_present_open(uint32_t role);
 VG_EXPORT int stream_renderer_modavd_present_request(void* endpoint,const void* bytes,uint32_t len,
                                                       void* reply,uint32_t capacity);
 VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint);
+// Host-only inherited pipe ownership transfers only when start returns 1.
+// No guest data can call these exports or choose the peer process.
+VG_EXPORT int stream_renderer_modavd_present_transport_start(uint64_t read_handle,uint64_t write_handle);
+VG_EXPORT int stream_renderer_modavd_present_transport_ready(void);
+VG_EXPORT void stream_renderer_modavd_present_transport_stop(void);
 
 
 VG_EXPORT int stream_renderer_resource_create(struct stream_renderer_resource_create_args* args,

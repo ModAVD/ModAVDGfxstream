@@ -176,6 +176,8 @@ cc_library(
     srcs = [
         "render_api.cpp",
         "virtio_gpu_gfxstream_renderer.cpp",
+        "explicit_render_present_transport.h",
+        "explicit_render_present_ipc.h",
     ],
     copts = GFXSTREAM_HOST_COPTS + [
         "-Wno-extern-c-compat",
@@ -209,6 +211,8 @@ cc_binary(
     srcs = [
         "render_api.cpp",
         "virtio_gpu_gfxstream_renderer.cpp",
+        "explicit_render_present_transport.h",
+        "explicit_render_present_ipc.h",
     ],
     copts = GFXSTREAM_HOST_COPTS,
     linkopts = GFXSTREAM_HOST_LINKOPTS,
