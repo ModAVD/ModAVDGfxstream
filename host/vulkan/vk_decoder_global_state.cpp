@@ -68,6 +68,10 @@
 #include "vk_common_operations.h"
 #include "vk_decoder_context.h"
 #include "vk_decoder_internal_structs.h"
+#include "qa_native_frame_verify.h"
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+#include "owned-qa-gfxstream-adapter.h"
+#endif
 #include "vk_decoder_snapshot.h"
 #include "vk_decoder_snapshot_utils.h"
 #include "vk_emulated_physical_device_memory.h"
@@ -2889,6 +2893,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         // Handle protected memory related features
+        bool qaProtectedRequested = false;
         {
             // b/329845987, protected memory is not supported on emulators.
             // We override feature information to mark as unsupported and need to return correct
@@ -2913,6 +2918,11 @@ class VkDecoderGlobalState::Impl {
                 pipelineProtectedAccessFeatureRequested = true;
             }
 
+            qaProtectedRequested = protectedMemoryFeatureRequested || pipelineProtectedAccessFeatureRequested;
+            for (uint32_t q = 0; q < pCreateInfo->queueCreateInfoCount; ++q) {
+                qaProtectedRequested = qaProtectedRequested ||
+                    (pCreateInfo->pQueueCreateInfos[q].flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT);
+            }
             if (emulateProtectedMemory) {
                 // Features are emulated, disable related bits before calling the underlying driver
                 if (protectedMemoryFeatures != nullptr &&
@@ -3088,6 +3098,42 @@ class VkDecoderGlobalState::Impl {
         // Filter device groups as they are effectively disabled.
         vk_struct_chain_filter<VkDeviceGroupDeviceCreateInfo>(&createInfoFiltered);
 
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+        bool qaWin32InteropEnabled = false;
+        // Only exact owned fixture + pre-bound private transport gets host-only
+        // external extensions. Never change guest extension enumeration.
+        if (modavd::qa::ownedQaTransportBound()) {
+            std::lock_guard<std::mutex> qaLock(mMutex);
+            auto pi = mPhysdevInfo.find(physicalDevice);
+            if (pi != mPhysdevInfo.end()) {
+                auto ii = mInstanceInfo.find(pi->second.instance);
+                qaWin32InteropEnabled = ii != mInstanceInfo.end() &&
+                    qaMetadataOptIn(gfxstream::base::getEnvironmentVariable("MODAVD_GFXSTREAM_QA_METADATA_RUN"),
+                        ii->second.applicationName, ii->second.engineName, qaProtectedRequested,
+                        mSnapshotState == SnapshotState::Loading);
+            }
+        }
+        if (qaWin32InteropEnabled) {
+            VkPhysicalDeviceProperties props{};
+            vk->vkGetPhysicalDeviceProperties(physicalDevice, &props);
+            if (props.apiVersion < VK_API_VERSION_1_1) return VK_ERROR_FEATURE_NOT_PRESENT;
+            uint32_t count = 0;
+            if (vk->vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr)
+                != VK_SUCCESS) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            std::vector<VkExtensionProperties> properties(count);
+            if (vk->vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, properties.data())
+                != VK_SUCCESS) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            for (const char* ext : { VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+                                    VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME }) {
+                if (std::none_of(properties.begin(), properties.end(), [ext](const auto& p) {
+                    return std::strcmp(p.extensionName, ext) == 0;
+                })) return VK_ERROR_EXTENSION_NOT_PRESENT;
+                if (std::none_of(updatedDeviceExtensions.begin(), updatedDeviceExtensions.end(),
+                    [ext](const char* p) { return std::strcmp(p, ext) == 0; }))
+                    updatedDeviceExtensions.push_back(ext);
+            }
+        }
+#endif
         createInfoFiltered.enabledExtensionCount = (uint32_t)updatedDeviceExtensions.size();
         createInfoFiltered.ppEnabledExtensionNames = updatedDeviceExtensions.data();
 
@@ -3152,6 +3198,14 @@ class VkDecoderGlobalState::Impl {
         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
         deviceInfo.emulateTextureAstc = emulateTextureAstc;
         deviceInfo.emulateProtectedMemory = emulateProtectedMemory;
+        deviceInfo.qaMetadata.enabled = qaMetadataOptIn(
+            gfxstream::base::getEnvironmentVariable("MODAVD_GFXSTREAM_QA_METADATA_RUN"),
+            instanceInfo.applicationName, instanceInfo.engineName, qaProtectedRequested,
+            mSnapshotState == SnapshotState::Loading);
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+        deviceInfo.qaWin32InteropEnabled = qaWin32InteropEnabled && deviceInfo.qaMetadata.enabled;
+#endif
+        if(deviceInfo.qaMetadata.enabled) GFXSTREAM_INFO("MODAVD_QA_METADATA begin schema=1 scope=own_fixture_only");
         deviceInfo.useAstcCpuDecompression =
             m_vkEmulation->getAstcLdrEmulationMode() == AstcEmulationMode::Cpu &&
             AstcCpuDecompressor::get().available();
@@ -3957,6 +4011,8 @@ class VkDecoderGlobalState::Impl {
             return;
         }
 
+        const auto& qa = deviceInfoIt->second.qaMetadata;
+        if(qa.enabled) GFXSTREAM_INFO("MODAVD_QA_METADATA summary images=%u depth=%u rg_color_unclassified=%u transient_depth=%u render_passes=%u depth_store=%u depth_dont_care=%u depth_other=%u detail_records=%u",qa.images,qa.depthImages,qa.rgUnclassified,qa.transientDepth,qa.renderPasses,qa.depthStore,qa.depthDontCare,qa.depthOther,qa.records);
         InstanceObjects::DeviceObjects deviceObjects;
         deviceObjects.device = mDeviceInfo.extract(deviceInfoIt);
         extractDeviceAndDependenciesLocked(device, deviceObjects);
@@ -4188,6 +4244,8 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
+        // QA metadata only: preserve original request scalars (never capture content).
+        const auto qaOriginalImage = *pCreateInfo;
         // Change creation parameters before the validation checks below as the
         // creation format and its device properties may change
         const bool needDecompression = deviceInfo->needEmulatedDecompression(pCreateInfo->format);
@@ -4256,6 +4314,14 @@ class VkDecoderGlobalState::Impl {
         }
 
         if (createRes != VK_SUCCESS) return createRes;
+        if (deviceInfo->qaMetadata.recordImage(qaOriginalImage)) {
+            GFXSTREAM_INFO("MODAVD_QA_METADATA image format=%u extent=%ux%ux%u usage=0x%x samples=%u depth=%u rg_color_unclassified=%u transient=%u",
+                uint32_t(qaOriginalImage.format), qaOriginalImage.extent.width, qaOriginalImage.extent.height, qaOriginalImage.extent.depth,
+                uint32_t(qaOriginalImage.usage), uint32_t(qaOriginalImage.samples),
+                unsigned(qaMetadataDepth(qaOriginalImage.format)&&(qaOriginalImage.usage&VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)),
+                unsigned(qaMetadataRG(qaOriginalImage.format)&&(qaOriginalImage.usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)),
+                unsigned((qaOriginalImage.usage&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)!=0));
+        }
 
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
@@ -11216,6 +11282,13 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
+        if(auto* info=gfxstream::base::find(mDeviceInfo,device); info&&info->qaMetadata.enabled){
+            auto& qa=info->qaMetadata; QaGraphicsMetadata::inc(qa.renderPasses);
+            for(uint32_t idx=0;idx<pCreateInfo->attachmentCount;++idx){
+                const auto& attachment=pCreateInfo->pAttachments[idx];
+                if(qa.recordDepth(attachment)) GFXSTREAM_INFO("MODAVD_QA_METADATA depth_attachment format=%u store_op=%u stencil_store_op=%u samples=%u declaration_only=1",uint32_t(attachment.format),uint32_t(attachment.storeOp),uint32_t(attachment.stencilStoreOp),uint32_t(attachment.samples));
+            }
+        }
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
         renderPassInfo.device = device;
@@ -11304,6 +11377,13 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
+        if(auto* info=gfxstream::base::find(mDeviceInfo,device); info&&info->qaMetadata.enabled){
+            auto& qa=info->qaMetadata; QaGraphicsMetadata::inc(qa.renderPasses);
+            for(uint32_t idx=0;idx<pCreateInfo->attachmentCount;++idx){
+                const auto& attachment=pCreateInfo->pAttachments[idx];
+                if(qa.recordDepth(attachment)) GFXSTREAM_INFO("MODAVD_QA_METADATA depth_attachment format=%u store_op=%u stencil_store_op=%u samples=%u declaration_only=1",uint32_t(attachment.format),uint32_t(attachment.storeOp),uint32_t(attachment.stencilStoreOp),uint32_t(attachment.samples));
+            }
+        }
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
         renderPassInfo.device = device;
@@ -12529,11 +12609,100 @@ class VkDecoderGlobalState::Impl {
         return VK_SUCCESS;
     }
 
-    VkResult on_vkSetDebugUtilsObjectTagEXT(gfxstream::base::BumpPool* /*pool*/,
-                                            VkSnapshotApiCallHandle /*apiCallHandle*/,
-                                            Boxed<VkDevice> /*device*/,
-                                            const VkDebugUtilsObjectTagInfoEXT* /*pTagInfo*/) {
-        return VK_SUCCESS;
+    VkResult on_vkSetDebugUtilsObjectTagEXT(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+                                           Boxed<VkDevice> boxedDevice, const VkDebugUtilsObjectTagInfoEXT* tag) {
+        using namespace modavd::qa;
+        if(!tag || tag->tagName!=kQaFrameTag)return VK_SUCCESS;
+        auto device=unbox_VkDevice(boxedDevice);
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* di=gfxstream::base::find(mDeviceInfo,device);
+        // Unrelated debug tags still take the original no-op above. Once a
+        // renderer explicitly requests this private magic, unsupported
+        // transport/scope must be an honest refusal, never a fake success.
+        if(!di || !di->qaMetadata.enabled)return VK_ERROR_FEATURE_NOT_PRESENT;
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+        // Negotiated host-plane V1 requires the authenticated private receiver,
+        // not the old native-only validation fallback.
+        if(!di->qaWin32InteropEnabled||!ownedQaTransportBound())
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
+        if(tag->sType!=VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT||tag->pNext||tag->tagSize!=sizeof(QaWireTag)||!tag->pTag)return VK_ERROR_VALIDATION_FAILED_EXT;
+        QaWireTag t{};std::memcpy(&t,tag->pTag,sizeof(t));
+        if(!validateWire(t))return VK_ERROR_VALIDATION_FAILED_EXT;
+        auto& f=di->qaWireFrame;
+        if(t.frameId!=f.lastCompleted+1)return VK_ERROR_VALIDATION_FAILED_EXT;
+        if(t.role<kRoleCommit){
+            // The standard typed object field is the only handle supplied; never
+            // interpret opaque payload bytes or inspect unrelated images.
+            if(tag->objectType!=VK_OBJECT_TYPE_IMAGE)return VK_ERROR_VALIDATION_FAILED_EXT;
+            auto image=try_unbox_VkImage(Boxed<VkImage>::fromRaw(tag->objectHandle));
+            auto* info=gfxstream::base::find(mImageInfo,image);
+            constexpr VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
+            if(!image||!info||info->device!=device||info->anbInfo||info->boundColorBuffer||info->compressInfo||!std::holds_alternative<ImageInfo::NormalImageMemory>(info->memoryState)||!info->getBoundMemory())return VK_ERROR_VALIDATION_FAILED_EXT;
+            const auto& ci=info->imageCreateInfoShallow;
+            const auto usage=VkImageUsageFlags((t.role==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+            const auto layout=t.role==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if(ci.format!=formats[t.role]||ci.extent.width!=t.width||ci.extent.height!=t.height||ci.extent.depth!=1||ci.samples!=VK_SAMPLE_COUNT_1_BIT||ci.mipLevels!=1||ci.arrayLayers!=1||ci.flags&VK_IMAGE_CREATE_PROTECTED_BIT||info->preSnapshotUsage.value_or(ci.usage)!=usage||info->layout!=layout)return VK_ERROR_VALIDATION_FAILED_EXT;
+            if(f.tag.frameId==0)f.tag=t;
+            if(!sameFrame(f.tag,t)||f.images[t.role])return VK_ERROR_VALIDATION_FAILED_EXT;
+            for(auto existing:f.images)if(existing==image)return VK_ERROR_VALIDATION_FAILED_EXT;
+            f.images[t.role]=image;return VK_SUCCESS;
+        }
+        if(tag->objectType!=VK_OBJECT_TYPE_FENCE||!sameFrame(f.tag,t))return VK_ERROR_VALIDATION_FAILED_EXT;
+        // Recheck every registered image after the last tag: the guest may
+        // have destroyed/recreated it or changed a layout before commit.
+        constexpr VkFormat commitFormats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
+        for(uint32_t role=0;role<5;role++){
+            auto image=f.images[role];auto* i=gfxstream::base::find(mImageInfo,image);
+            if(!image||!i||i->device!=device||!std::holds_alternative<ImageInfo::NormalImageMemory>(i->memoryState)||!i->getBoundMemory()||i->anbInfo||i->boundColorBuffer||i->compressInfo)return VK_ERROR_VALIDATION_FAILED_EXT;
+            const auto& ci=i->imageCreateInfoShallow;
+            const auto usage=VkImageUsageFlags((role==1?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+            const auto layout=role==1?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if(ci.format!=commitFormats[role]||ci.extent.width!=t.width||ci.extent.height!=t.height||ci.extent.depth!=1||ci.samples!=VK_SAMPLE_COUNT_1_BIT||ci.mipLevels!=1||ci.arrayLayers!=1||(ci.flags&VK_IMAGE_CREATE_PROTECTED_BIT)||i->preSnapshotUsage.value_or(ci.usage)!=usage||i->layout!=layout)return VK_ERROR_VALIDATION_FAILED_EXT;
+        }
+        auto fence=try_unbox_VkFence(Boxed<VkFence>::fromRaw(tag->objectHandle));
+        auto* fi=gfxstream::base::find(mFenceInfo,fence);auto vk=dispatch_VkDevice(boxedDevice);
+        if(!fence||!fi||fi->device!=device||fi->external||vk->vkGetFenceStatus(device,fence)!=VK_SUCCESS)return VK_ERROR_VALIDATION_FAILED_EXT;
+        auto queues=di->queues.find(t.queueFamily);
+        if(di->queues.size()!=1||queues==di->queues.end()||queues->second.size()!=1)return VK_ERROR_FEATURE_NOT_PRESENT;
+        auto q=queues->second[0];auto* qi=gfxstream::base::find(mQueueInfo,q);
+        auto* pi=gfxstream::base::find(mPhysdevInfo,di->physicalDevice);
+        // Never enter a shared virtual queue with potentially deferred submits.
+        if(!qi||qi->device!=device||qi->usingSharedPhysicalQueue||!qi->queueMutex||!pi||!pi->memoryPropertiesHelper)return VK_ERROR_FEATURE_NOT_PRESENT;
+        std::lock_guard<std::mutex> queueLock(*qi->queueMutex);
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+        if (di->qaWin32InteropEnabled) {
+            const OwnedQaHostVkContext ctx{pi->instance, di->physicalDevice, device, q,
+                t.queueFamily, vk->vkGetInstanceProcAddr, true, true};
+            std::array<OwnedQaVkImage,5> verified{};
+            for (uint32_t role=0; role<5; ++role) {
+                const auto* info = gfxstream::base::find(mImageInfo, f.images[role]);
+                const auto& ci = info->imageCreateInfoShallow;
+                verified[role] = {OwnedQaRole(role), f.images[role], ci.format, info->layout,
+                    {ci.extent.width, ci.extent.height}, info->preSnapshotUsage.value_or(ci.usage), t.queueFamily};
+            }
+            const auto r = ownedQaBridgeCommit(di->qaWin32Sender, ctx, f, t, fence, verified);
+            if (r.outcome == OwnedQaBridgeOutcome::SourceLifetimeUncertain) {
+                // Only exact owned QA process: never resume guest with source
+                // images potentially still being read by the interop copy.
+                GFXSTREAM_FATAL("Owned QA external copy lifetime uncertain; stopping QA host.");
+            }
+            bool pass = r.outcome == OwnedQaBridgeOutcome::Pass;
+            GFXSTREAM_INFO("MODAVD_QA_WIN32_DLSS frame=%llu slot=%u roles=5 outcome=%u output_hash=%016llx foreground=%llx background=%llx",
+                static_cast<unsigned long long>(t.frameId), t.slot, static_cast<unsigned>(r.outcome),
+                static_cast<unsigned long long>(r.outputHash), static_cast<unsigned long long>(r.foreground),
+                static_cast<unsigned long long>(r.background));
+            if (pass) f.lastCompleted=t.frameId;
+            f.clear();
+            return pass ? VK_SUCCESS : VK_ERROR_VALIDATION_FAILED_EXT;
+        }
+#endif
+        const auto& mp=pi->memoryPropertiesHelper->getHostMemoryProperties();
+        bool pass=qaVerifyNativeFrame(vk,device,q,t.queueFamily,mp,f);
+        GFXSTREAM_INFO("MODAVD_QA_FRAME_NATIVE frame=%llu slot=%u roles=5 producer_ready=1 host_gpu_consumer=%s",static_cast<unsigned long long>(t.frameId),t.slot,pass?"PASS":"FAIL");
+        if(pass)f.lastCompleted=t.frameId;
+        f.clear();
+        return pass?VK_SUCCESS:VK_ERROR_VALIDATION_FAILED_EXT;
     }
 
     void on_DeviceLost() {
@@ -13860,6 +14029,17 @@ class VkDecoderGlobalState::Impl {
             VkDevice device = deviceObjects.device.key();
             DeviceInfo& deviceInfo = deviceObjects.device.mapped();
             VulkanDispatch* deviceDispatch = dispatch_VkDevice(deviceInfo.boxed);
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+            // Cross-process leases must retire before destroying the imported
+            // Vulkan objects or underlying host VkDevice.
+            if (deviceInfo.qaWin32Sender) {
+                if (!deviceInfo.qaWin32Sender->close()) {
+                    GFXSTREAM_FATAL("Owned QA device destruction with outstanding external lease; stopping QA host.");
+                    return;
+                }
+                deviceInfo.qaWin32Sender.reset();
+            }
+#endif
 
             cancelSyncFdFences(device, deviceObjects.fences);
 

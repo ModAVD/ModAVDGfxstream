@@ -41,6 +41,22 @@ extern "C" {
 #include "vulkan/vulkan_dispatch.h"
 
 
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+namespace modavd::qa {
+int ownedQaBindFromInheritedEnvironment() noexcept;
+void ownedQaCloseTransport() noexcept;
+}
+namespace {
+// Init failure closes the attached endpoint; successful init keeps it until
+// frontend teardown. No guard activity when the default non-QA path runs.
+struct OwnedQaRendererInitGuard {
+    bool active=false;
+    ~OwnedQaRendererInitGuard() { if(active) modavd::qa::ownedQaCloseTransport(); }
+};
+bool sOwnedQaRendererInit=false;
+}
+#endif
+
 using namespace std::literals;
 
 using gfxstream::host::FrameBuffer;
@@ -623,6 +639,14 @@ VG_EXPORT int stream_renderer_get_metrics(struct GfxstreamMetrics* metrics) {
 
 VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer_params,
                                    uint64_t num_params) {
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+    const int ownedQa = modavd::qa::ownedQaBindFromInheritedEnvironment();
+    if (ownedQa < 0) {
+        GFXSTREAM_ERROR("Explicit owned graphics QA transport rejected");
+        return -EINVAL;
+    }
+    OwnedQaRendererInitGuard ownedQaGuard{ownedQa == 1};
+#endif
     // Required parameters.
     std::unordered_set<uint64_t> required_params{STREAM_RENDERER_PARAM_USER_DATA,
                                                  STREAM_RENDERER_PARAM_RENDERER_FLAGS,
@@ -898,6 +922,12 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
         return initRes;
     }
 
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+    if (ownedQaGuard.active) {
+        sOwnedQaRendererInit=true;
+        ownedQaGuard.active=false;
+    }
+#endif
     GFXSTREAM_INFO("Gfxstream initialized successfully!");
     return 0;
 }
@@ -913,6 +943,12 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
 VG_EXPORT void stream_renderer_teardown() {
     GFXSTREAM_INFO("Gfxstream shutting down.");
     sFrontend()->teardown();
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+    if (sOwnedQaRendererInit) {
+        modavd::qa::ownedQaCloseTransport();
+        sOwnedQaRendererInit=false;
+    }
+#endif
     GFXSTREAM_INFO("Gfxstream shut down completed!");
 }
 

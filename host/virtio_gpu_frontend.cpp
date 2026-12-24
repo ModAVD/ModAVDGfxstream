@@ -46,6 +46,12 @@
 #include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_timelines.h"
 
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+namespace modavd::qa {
+bool ownedQaTransportBound() noexcept;
+}
+#endif
+
 namespace gfxstream {
 namespace host {
 namespace {
@@ -612,6 +618,14 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             memset(capset, 0, sizeof(*capset));
 
             capset->protocolVersion = 1;
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+            // Advertise only when the exact owned host launcher has
+            // authenticated and bound its inherited private renderer endpoint.
+            // This capability is not permission to tag arbitrary resources:
+            // the scoped decoder still verifies device, object, role and fence.
+            capset->modavdOwnedQaMetadataVersion =
+                modavd::qa::ownedQaTransportBound() ? 1u : 0u;
+#endif
             capset->ringSize = 12288;
             capset->bufferSize = 1048576;
 

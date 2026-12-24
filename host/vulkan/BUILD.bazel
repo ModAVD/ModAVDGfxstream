@@ -59,6 +59,42 @@ cc_library(
     ],
 )
 
+# Deliberately only enabled on the Windows owned-fixture QA build.
+config_setting(
+    name = "owned_qa_win32_bridge",
+    define_values = {"modavd_owned_qa_win32_bridge": "1"},
+    constraint_values = ["@platforms//os:windows"],
+)
+
+cc_library(
+    name = "owned_qa_win32_bridge_impl",
+    srcs = [
+        "owned-qa-vk-sender.cpp",
+        "owned-qa-gfxstream-endpoint.cpp",
+        "owned-qa-gfxstream-adapter.cpp",
+    ],
+    hdrs = [
+        "owned-qa-native-contract.h",
+        "owned-qa-vk-sender.h",
+        "owned-qa-wire-adapter.h",
+        "owned-qa-private-transport.h",
+        "owned-qa-gfxstream-endpoint.h",
+        "owned-qa-gfxstream-adapter.h",
+        "qa_frame_wire.h",
+    ],
+    copts = GFXSTREAM_HOST_COPTS + ["/EHsc"],
+    local_defines = GFXSTREAM_HOST_DEFINES,
+    includes = ["."],
+    linkopts = GFXSTREAM_HOST_LINKOPTS + [
+        "-DEFAULTLIB:d3d12.lib",
+        "-DEFAULTLIB:dxgi.lib",
+        "-DEFAULTLIB:dxguid.lib",
+        "-DEFAULTLIB:bcrypt.lib",
+    ],
+    deps = ["//third_party/vulkan:gfxstream_vulkan_headers"],
+    target_compatible_with = ["@platforms//os:windows"],
+)
+
 cc_library(
     name = "gfxstream_vulkan_server",
     srcs = [
@@ -117,6 +153,9 @@ cc_library(
         "vk_decoder.h",
         "vk_decoder_context.h",
         "vk_decoder_global_state.h",
+        "qa_graphics_metadata.h",
+        "qa_frame_wire.h",
+        "qa_native_frame_verify.h",
         "vk_decoder_internal_structs.h",
         "vk_decoder_snapshot.h",
         "vk_decoder_snapshot_utils.h",
@@ -153,6 +192,10 @@ cc_library(
         ],
         "//conditions:default": [],
     }),
+    defines = select({
+        ":owned_qa_win32_bridge": ["MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE=1"],
+        "//conditions:default": [],
+    }),
     local_defines = GFXSTREAM_HOST_DEFINES,
     textual_hdrs = [
         "vk_sub_decoder.cpp",
@@ -181,7 +224,10 @@ cc_library(
         "//third_party/renderdoc",
         "//third_party/vulkan:gfxstream_vulkan_headers",
         "//third_party/xcb",
-    ],
+    ] + select({
+        ":owned_qa_win32_bridge": [":owned_qa_win32_bridge_impl"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_test(

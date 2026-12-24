@@ -131,6 +131,12 @@ struct vulkanCapset {
     uint32_t hasTraceAsyncCommand;
     uint32_t hasSetMetadataCommand;
     uint32_t hasGuestCapabilities;
+    // Field at word 29 exists in the matching Mesa guest ABI. This host
+    // does not advertise reply-less resets unless implemented separately.
+    uint32_t hasAsyncResets;
+    // Word 30. This is a private owned-fixture transport version, NOT
+    // a game or a general render-metadata capability. Zero is unsupported.
+    uint32_t modavdOwnedQaMetadataVersion;
 };
 
 struct glesCapset {

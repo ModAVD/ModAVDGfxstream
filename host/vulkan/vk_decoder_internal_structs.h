@@ -35,6 +35,11 @@
 #include <variant>
 
 #include "vk_vvl_configuration.h"
+#include "qa_graphics_metadata.h"
+#include "qa_frame_wire.h"
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+#include "owned-qa-vk-sender.h"
+#endif
 
 #include "common/goldfish_vk_deepcopy.h"
 #include "debug_utils_helper.h"
@@ -263,6 +268,12 @@ struct ExternalFenceInfo {
 };
 
 struct DeviceInfo {
+    QaGraphicsMetadata qaMetadata;
+    modavd::qa::QaWireFrame qaWireFrame;
+#ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
+    bool qaWin32InteropEnabled = false;
+    std::unique_ptr<modavd::qa::OwnedQaVkSender> qaWin32Sender;
+#endif
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
     bool emulateTextureEtc2 = false;
