@@ -214,7 +214,10 @@ cc_binary(
         "explicit_render_present_transport.h",
         "explicit_render_present_ipc.h",
     ],
-    copts = GFXSTREAM_HOST_COPTS,
+    copts = GFXSTREAM_HOST_COPTS + select({
+        "@platforms//os:windows": ["/EHsc"],
+        "//conditions:default": [],
+    }),
     linkopts = GFXSTREAM_HOST_LINKOPTS,
     linkshared = True,
     local_defines = GFXSTREAM_HOST_DEFINES,

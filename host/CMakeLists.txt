@@ -181,6 +181,10 @@ add_library(
     render_api.cpp
     virtio_gpu_gfxstream_renderer.cpp)
 
+if(MSVC)
+    set_source_files_properties(virtio_gpu_gfxstream_renderer.cpp PROPERTIES COMPILE_OPTIONS "/EHsc")
+endif()
+
 target_link_libraries(
     gfxstream_backend
     PUBLIC
