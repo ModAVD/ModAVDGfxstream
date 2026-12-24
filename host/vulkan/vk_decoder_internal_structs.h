@@ -631,6 +631,7 @@ struct SemaphoreInfo {
     VkQueue renderProducerQueue{};
     uint64_t renderProducerValue=0;
     bool renderTimelineImported=false;
+    bool renderGuestSignalSeen=false;
 #endif
     VkDevice device;
     Boxed<VkSemaphore> boxed;

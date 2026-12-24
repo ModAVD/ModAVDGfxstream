@@ -9732,7 +9732,7 @@ class VkDecoderGlobalState::Impl {
            rs->device!=device||ts->device!=device||!rs->isTimelineSemaphore||!ts->isTimelineSemaphore||
            rs->renderTimelineImported||ts->renderTimelineImported||
            rs->renderProducerQueue!=queue||rs->renderProducerValue!=o.readyValue||
-           ts->renderProducerQueue!=VK_NULL_HANDLE)
+           ts->renderProducerQueue!=VK_NULL_HANDLE||ts->renderGuestSignalSeen)
             return VK_ERROR_VALIDATION_FAILED_EXT;
         auto pin=std::make_shared<RenderInputSourcePin>();
         pin->owner=d->renderInputOwner;pin->ready=ready;pin->retired=retired;
@@ -10462,7 +10462,7 @@ class VkDecoderGlobalState::Impl {
 #ifdef _WIN32
     static bool renderInputSignalScope(const VkSubmitInfo& s,uint32_t i) {
         const auto* timeline=vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&s);
-        return timeline&&i<timeline->signalSemaphoreValueCount;
+        return timeline&&timeline->pSignalSemaphoreValues&&i<timeline->signalSemaphoreValueCount;
     }
     static bool renderInputSignalScope(const VkSubmitInfo2& s,uint32_t i) {
         return (s.pSignalSemaphoreInfos[i].stageMask&VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)!=0;
@@ -10738,6 +10738,10 @@ class VkDecoderGlobalState::Impl {
                     if (semaphoreInfo) {
                         semaphoreInfo->latestUse = queueCompletedWaitable;
 #ifdef _WIN32
+                        // The retire timeline must be host-signal-only, even if a
+                        // guest signal lacks usable ready-queue provenance.
+                        if(semaphoreInfo->isTimelineSemaphore)
+                            semaphoreInfo->renderGuestSignalSeen=true;
                         if(semaphoreInfo->isTimelineSemaphore && !sharedQueue && canDispatch &&
                            renderInputDevice && renderInputDevice->renderInputOwner &&
                            !semaphoreInfo->renderTimelineImported &&
