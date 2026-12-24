@@ -67,6 +67,18 @@ config_setting(
 )
 
 cc_library(
+    name = "explicit_render_input_win32",
+    srcs = ["explicit_render_input_export_vk.cpp"],
+    hdrs = ["explicit_render_input_export_vk.h"],
+    copts = GFXSTREAM_HOST_COPTS + ["/EHsc"],
+    defines = GFXSTREAM_HOST_VK_DEFINES,
+    includes = ["."],
+    linkopts = GFXSTREAM_HOST_LINKOPTS + ["-DEFAULTLIB:d3d12.lib","-DEFAULTLIB:dxgi.lib","-DEFAULTLIB:dxguid.lib"],
+    deps = ["//host/common:gfxstream_host_common","//third_party/vulkan:gfxstream_vulkan_headers"],
+    target_compatible_with = ["@platforms//os:windows"],
+)
+
+cc_library(
     name = "owned_qa_win32_bridge_impl",
     srcs = [
         "owned-qa-vk-sender.cpp",
@@ -157,6 +169,7 @@ cc_library(
         "qa_frame_wire.h",
         "qa_native_frame_verify.h",
         "vk_decoder_internal_structs.h",
+        "explicit_render_input_export_vk.h",
         "vk_decoder_snapshot.h",
         "vk_decoder_snapshot_utils.h",
         "vk_emulated_physical_device_memory.h",
@@ -225,6 +238,9 @@ cc_library(
         "//third_party/vulkan:gfxstream_vulkan_headers",
         "//third_party/xcb",
     ] + select({
+        "@platforms//os:windows": [":explicit_render_input_win32"],
+        "//conditions:default": [],
+    }) + select({
         ":owned_qa_win32_bridge": [":owned_qa_win32_bridge_impl"],
         "//conditions:default": [],
     }),

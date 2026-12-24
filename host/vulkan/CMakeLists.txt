@@ -53,6 +53,10 @@ add_library(gfxstream-vulkan-server
             vulkan_handle_mapping.cpp
             vulkan_stream.cpp
             )
+if(WIN32)
+    target_sources(gfxstream-vulkan-server PRIVATE explicit_render_input_export_vk.cpp)
+    target_link_libraries(gfxstream-vulkan-server PRIVATE d3d12 dxgi dxguid)
+endif()
 set_source_files_properties(vk_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
 set_source_files_properties(vk_sub_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
 set_source_files_properties(vk_decoder_snapshot.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)

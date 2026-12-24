@@ -49,6 +49,7 @@ class Stream;
 
 namespace gfxstream {
 namespace host {
+class ProcessResources;
 namespace vk {
 
 class VkDecoderSnapshot;
@@ -82,6 +83,8 @@ class VkDecoderGlobalState {
     static void reset();
 
     // Snapshot save/load
+    void invalidateRenderInputTimeline(VkSemaphore);
+    VkResult onModavdSubmitRenderInputs(const ProcessResources*,const uint8_t*,size_t);
     bool snapshotsEnabled() const;
     bool isSnapshotCurrentlyLoading() const;
     void setSnapshotLoadError();

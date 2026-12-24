@@ -29,6 +29,7 @@
 //
 
 #include "vk_decoder.h"
+#include "gfxstream/host/explicit_render_input_wire.h"
 
 #include <cstring>
 #include <functional>
@@ -148,8 +149,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
         std::atomic<uint32_t>* seqnoPtr =
             processResources ? processResources->getSequenceNumberPtr() : nullptr;
 
+        const bool explicitInputs = opcode == modavd::frame_inputs::kSubmitOpcode;
+        const size_t explicitHeader = m_queueSubmitWithCommandsEnabled ? 12 : 8;
+        if (explicitInputs && (packetLen != explicitHeader + modavd::frame_inputs::kSubmitBodyBytes ||
+                               (m_queueSubmitWithCommandsEnabled && !seqnoPtr))) {
+            return ptr - (unsigned char*)buf;
+        }
         if (m_queueSubmitWithCommandsEnabled &&
-            ((opcode >= OP_vkFirst && opcode < OP_vkLast) ||
+            (explicitInputs || (opcode >= OP_vkFirst && opcode < OP_vkLast) ||
              (opcode >= OP_vkFirst_old && opcode < OP_vkLast_old))) {
             uint32_t seqno;
             memcpy(&seqno, *readStreamPtrPtr, sizeof(uint32_t));
@@ -212,6 +219,18 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
         gfx_logger.recordCommandExecution();
 
         switch (opcode) {
+            case modavd::frame_inputs::kSubmitOpcode: {
+                VkResult result=VK_ERROR_FEATURE_NOT_PRESENT;
+                if (!m_forSnapshotLoad && !m_snapshotsEnabled && processResources && m_queueSubmitWithCommandsEnabled) {
+                    result=m_state->onModavdSubmitRenderInputs(processResources,*readStreamPtrPtr,
+                        modavd::frame_inputs::kSubmitBodyBytes);
+                }
+                vkStream->unsetHandleMapping();
+                vkStream->write(&result,sizeof(result));
+                vkStream->commitWrite();
+                if(m_queueSubmitWithCommandsEnabled) seqnoPtr->fetch_add(1,std::memory_order_seq_cst);
+                break;
+            }
 #ifdef VK_BASE_VERSION_1_0
             case OP_vkCreateInstance: {
                 GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
@@ -14613,6 +14632,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkSignalSemaphoreKHR_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
+                    m_state->invalidateRenderInputTimeline(pSignalInfo->semaphore);
                     vkSignalSemaphoreKHR_VkResult_return =
                         vk->vkSignalSemaphoreKHR(unboxed_device, pSignalInfo);
                 }

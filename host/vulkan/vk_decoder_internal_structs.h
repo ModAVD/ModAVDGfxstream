@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #pragma once
+#include "explicit_render_input_export_vk.h"
+#include "gfxstream/host/explicit_render_present_observer.h"
 
 #include <vulkan/vulkan.h>
 
@@ -267,7 +269,23 @@ struct ExternalFenceInfo {
     VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
 };
 
+#ifdef _WIN32
+struct RenderInputSourcePin {
+    std::shared_ptr<const ProcessResources> owner;
+    std::array<VkImage,5> images{};
+    std::array<VkDeviceMemory,5> memory{};
+    VkSemaphore ready{}, retired{};
+};
+#endif
+
 struct DeviceInfo {
+#ifdef _WIN32
+    std::shared_ptr<const ProcessResources> renderInputOwner;
+    bool renderInputTimeline=false, renderInputProtected=true;
+    std::shared_ptr<RenderInputExportSession> renderInputSession;
+    std::shared_ptr<RenderInputSourcePin> renderInputPin;
+    std::unique_ptr<RenderInputCopy> renderInputCopy;
+#endif
     QaGraphicsMetadata qaMetadata;
     modavd::qa::QaWireFrame qaWireFrame;
 #ifdef MODAVD_GFXSTREAM_OWNED_QA_WIN32_BRIDGE
@@ -609,6 +627,11 @@ struct FenceInfo {
 };
 
 struct SemaphoreInfo {
+#ifdef _WIN32
+    VkQueue renderProducerQueue{};
+    uint64_t renderProducerValue=0;
+    bool renderTimelineImported=false;
+#endif
     VkDevice device;
     Boxed<VkSemaphore> boxed;
     int externalHandleId = 0;

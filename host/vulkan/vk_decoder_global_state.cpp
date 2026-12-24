@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vk_decoder_global_state.h"
+#include "gfxstream/host/explicit_render_input_wire.h"
+#include "explicit_render_input_export_vk.h"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -3134,6 +3136,36 @@ class VkDecoderGlobalState::Impl {
             }
         }
 #endif
+#ifdef _WIN32
+        // Host-only interoperability capability is not renderer authorization.
+        // Actual app/owner/device admission occurs at explicit submit.
+        bool productionInterop=false;
+        if (!qaProtectedRequested && !snapshotsEnabled() &&
+            m_vkEmulation && m_vkEmulation->getGlobalState() &&
+            m_vkEmulation->getGlobalState()->explicitRenderPresentObserver()) {
+            VkPhysicalDeviceProperties props{};
+            vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
+            auto hasExtension=[](const auto& extensions,const char* name) {
+                return std::any_of(extensions.begin(),extensions.end(),[&](const auto& x) {
+                    return std::strcmp(x.extensionName,name)==0;
+                });
+            };
+            uint32_t count=0;
+            if(props.vendorID==0x10de&&props.apiVersion>=VK_API_VERSION_1_2&&
+               vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,nullptr)==VK_SUCCESS) {
+                std::vector<VkExtensionProperties> properties(count);
+                if(vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,properties.data())==VK_SUCCESS&&
+                   hasExtension(properties,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)&&
+                   hasExtension(properties,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)) {
+                    for(const char* ext:{VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME})
+                        if(std::none_of(updatedDeviceExtensions.begin(),updatedDeviceExtensions.end(),
+                              [ext](const char* x){return std::strcmp(x,ext)==0;}))
+                            updatedDeviceExtensions.push_back(ext);
+                    productionInterop=true;
+                }
+            }
+        }
+#endif
         createInfoFiltered.enabledExtensionCount = (uint32_t)updatedDeviceExtensions.size();
         createInfoFiltered.ppEnabledExtensionNames = updatedDeviceExtensions.data();
 
@@ -3194,6 +3226,14 @@ class VkDecoderGlobalState::Impl {
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mDeviceInfo, *pDevice);
         auto& deviceInfo = mDeviceInfo[*pDevice];
         deviceInfo.physicalDevice = physicalDevice;
+#ifdef _WIN32
+        if(productionInterop)deviceInfo.renderInputOwner=getCurrentProcessResources();
+        deviceInfo.renderInputProtected=qaProtectedRequested;
+        if(const auto* feat=vk_find_struct<VkPhysicalDeviceTimelineSemaphoreFeatures>(&createInfoFiltered))
+            deviceInfo.renderInputTimeline=feat->timelineSemaphore;
+        if(const auto* feat=vk_find_struct<VkPhysicalDeviceVulkan12Features>(&createInfoFiltered))
+            deviceInfo.renderInputTimeline=feat->timelineSemaphore;
+#endif
         deviceInfo.maxImageDimension2D = physicalDeviceInfo.props.limits.maxImageDimension2D;
         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
         deviceInfo.emulateTextureAstc = emulateTextureAstc;
@@ -4490,8 +4530,27 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+#ifdef _WIN32
+    void drainRenderInputCopyLocked(VkDevice device, VkImage image, VkDeviceMemory memory,
+                                    VkSemaphore semaphore) REQUIRES(mMutex) {
+        auto* d=gfxstream::base::find(mDeviceInfo,device);
+        if(!d||!d->renderInputPin||!d->renderInputCopy)return;
+        const auto& pin=*d->renderInputPin;
+        if(d->renderInputCopy->complete()||
+           (image&&std::find(pin.images.begin(),pin.images.end(),image)!=pin.images.end())||
+           (memory&&std::find(pin.memory.begin(),pin.memory.end(),memory)!=pin.memory.end())||
+           (semaphore&&(semaphore==pin.ready||semaphore==pin.retired))) {
+            d->renderInputCopy.reset();
+            d->renderInputPin.reset();
+        }
+    }
+#endif
+
     void destroyImageLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkImage image)
         REQUIRES(mMutex) {
+#ifdef _WIN32
+        drainRenderInputCopyLocked(device,image,VK_NULL_HANDLE,VK_NULL_HANDLE);
+#endif
         auto imageInfoIt = mImageInfo.find(image);
         if (imageInfoIt == mImageInfo.end()) return;
         auto& imageInfo = imageInfoIt->second;
@@ -5627,6 +5686,8 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
 
+            if(auto* target=gfxstream::base::find(mSemaphoreInfo,pImportSemaphoreFdInfo->semaphore))
+                target->renderTimelineImported=true;
             handle = dupExternalSync(infoPtr->externalHandle);
         }
 
@@ -5767,6 +5828,9 @@ class VkDecoderGlobalState::Impl {
         if (semaphoreInfoIt == mSemaphoreInfo.end()) return;
         auto& semaphoreInfo = semaphoreInfoIt->second;
 
+#ifdef _WIN32
+        drainRenderInputCopyLocked(device,VK_NULL_HANDLE,VK_NULL_HANDLE,semaphore);
+#endif
         destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore, deviceInfo,
                                           semaphoreInfo);
         mSemaphoreInfo.erase(semaphoreInfoIt);
@@ -5994,11 +6058,22 @@ class VkDecoderGlobalState::Impl {
         return VK_SUCCESS;
     }
 
+    void invalidateRenderInputTimeline(VkSemaphore semaphore) {
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        if(auto* info=gfxstream::base::find(mSemaphoreInfo,semaphore)){
+            info->renderProducerQueue=VK_NULL_HANDLE;
+            info->renderTimelineImported=true;
+        }
+#endif
+    }
+
     VkResult on_vkSignalSemaphore(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                   Boxed<VkDevice> boxed_device, const VkSemaphoreSignalInfo* pSignalInfo) {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
+        invalidateRenderInputTimeline(pSignalInfo->semaphore);
         VkResult res = deviceDispatch->vkSignalSemaphore(device, pSignalInfo);
         if (res != VK_SUCCESS) {
             return res;
@@ -9349,6 +9424,9 @@ class VkDecoderGlobalState::Impl {
 
     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory)
         REQUIRES(mMutex) {
+#ifdef _WIN32
+        drainRenderInputCopyLocked(device,VK_NULL_HANDLE,memory,VK_NULL_HANDLE);
+#endif
         auto memoryInfoIt = mMemoryInfo.find(memory);
         if (memoryInfoIt == mMemoryInfo.end()) return;
         auto& memoryInfo = memoryInfoIt->second;
@@ -9612,6 +9690,113 @@ class VkDecoderGlobalState::Impl {
         deviceInfo->deviceOpTracker->PollAndProcessGarbage();
 
         return VK_SUCCESS;
+    }
+
+    VkResult onModavdSubmitRenderInputs(const ProcessResources* owner,const uint8_t* bytes,size_t length) {
+        using namespace modavd::frame_inputs;
+        SubmitObjects o;FrameMetadata metadata;
+        if(!decodeSubmitBody(bytes,length,o,metadata))return VK_ERROR_VALIDATION_FAILED_EXT;
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        if(!owner||!m_vkEmulation||!m_vkEmulation->getGlobalState()||snapshotsEnabled()||
+           mSnapshotState==SnapshotState::Loading)return VK_ERROR_FEATURE_NOT_PRESENT;
+        auto observer=m_vkEmulation->getGlobalState()->explicitRenderPresentObserver();
+        if(!observer)return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto device=try_unbox_VkDevice(Boxed<VkDevice>::fromRaw(o.device));
+        const auto queue=try_unbox_VkQueue(Boxed<VkQueue>::fromRaw(o.queue));
+        auto* d=gfxstream::base::find(mDeviceInfo,device);
+        auto* q=gfxstream::base::find(mQueueInfo,queue);
+        if(!d||!q||d->boxed.toRaw()!=o.device||q->boxed.toRaw()!=o.queue||q->device!=device||
+           q->usingSharedPhysicalQueue||!q->queueMutex||d->renderInputOwner.get()!=owner||
+           d->renderInputProtected||!d->renderInputTimeline||
+           !hasDeviceExtension(device,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)||
+           !hasDeviceExtension(device,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        size_t queues=0;for(const auto& item:d->queues)queues+=item.second.size();
+        if(queues!=1)return VK_ERROR_FEATURE_NOT_PRESENT;
+        drainRenderInputCopyLocked(device,VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE);
+        if(d->renderInputCopy)return VK_NOT_READY;
+        const auto present=try_unbox_VkImage(Boxed<VkImage>::fromRaw(o.presentImage));
+        auto* pi=gfxstream::base::find(mImageInfo,present);
+        if(!pi||pi->boxed.toRaw()!=o.presentImage||pi->device!=device||!pi->anbInfo||
+           !pi->anbInfo->isUsingNativeImage()||
+           (pi->imageCreateInfoShallow.flags&VK_IMAGE_CREATE_PROTECTED_BIT)||
+           pi->imageCreateInfoShallow.extent.width!=metadata.renderWidth||
+           pi->imageCreateInfoShallow.extent.height!=metadata.renderHeight)
+            return VK_ERROR_VALIDATION_FAILED_EXT;
+        const auto ready=try_unbox_VkSemaphore(Boxed<VkSemaphore>::fromRaw(o.ready));
+        const auto retired=try_unbox_VkSemaphore(Boxed<VkSemaphore>::fromRaw(o.retired));
+        auto* rs=gfxstream::base::find(mSemaphoreInfo,ready);
+        auto* ts=gfxstream::base::find(mSemaphoreInfo,retired);
+        if(!rs||!ts||rs->boxed.toRaw()!=o.ready||ts->boxed.toRaw()!=o.retired||
+           rs->device!=device||ts->device!=device||!rs->isTimelineSemaphore||!ts->isTimelineSemaphore||
+           rs->renderTimelineImported||ts->renderTimelineImported||
+           rs->renderProducerQueue!=queue||rs->renderProducerValue!=o.readyValue||
+           ts->renderProducerQueue!=VK_NULL_HANDLE)
+            return VK_ERROR_VALIDATION_FAILED_EXT;
+        auto pin=std::make_shared<RenderInputSourcePin>();
+        pin->owner=d->renderInputOwner;pin->ready=ready;pin->retired=retired;
+        RenderInputCopySource source;
+        source.metadata=metadata;source.ready=ready;source.retired=retired;
+        source.readyValue=o.readyValue;source.retiredValue=o.retiredValue;
+        source.boxedDevice=o.device;source.boxedQueue=o.queue;source.boxedPresentImage=o.presentImage;
+        constexpr VkFormat fmts[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,VK_FORMAT_R8_UNORM,VK_FORMAT_R8_UNORM};
+        for(size_t i=0;i<5;i++){
+            const auto image=try_unbox_VkImage(Boxed<VkImage>::fromRaw(o.images[i]));
+            auto* info=gfxstream::base::find(mImageInfo,image);
+            if(!info||info->boxed.toRaw()!=o.images[i]||info->device!=device||info->anbInfo||
+               info->compressInfo||info->boundColorBuffer||info->externalHandleTypes||
+               !std::holds_alternative<ImageInfo::NormalImageMemory>(info->memoryState))
+                return VK_ERROR_VALIDATION_FAILED_EXT;
+            const auto& ci=info->imageCreateInfoShallow;
+            constexpr VkImageUsageFlags usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+            const auto requested=info->preSnapshotUsage.value_or(ci.usage);
+            if(ci.flags||ci.imageType!=VK_IMAGE_TYPE_2D||ci.tiling!=VK_IMAGE_TILING_OPTIMAL||
+               ci.sharingMode!=VK_SHARING_MODE_EXCLUSIVE||ci.extent.width!=metadata.renderWidth||
+               ci.extent.height!=metadata.renderHeight||ci.extent.depth!=1||ci.mipLevels!=1||
+               ci.arrayLayers!=1||ci.samples!=VK_SAMPLE_COUNT_1_BIT||(requested&usage)!=usage||
+               (requested&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)||
+               (ci.format!=fmts[i]&&!(i==1&&ci.format==VK_FORMAT_R32_SFLOAT))||
+               info->layout!=(ci.format==VK_FORMAT_D32_SFLOAT?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+                return VK_ERROR_VALIDATION_FAILED_EXT;
+            auto memory=info->getBoundMemory();
+            auto* mi=gfxstream::base::find(mMemoryInfo,memory);
+            if(!mi||mi->device!=device||mi->ptr||mi->directMapped||mi->virtioGpuMapped||
+               mi->sharedMemory||mi->heapMemory||mi->boundBuffer||mi->boundColorBuffer||
+               mi->blobId||!info->memorySize||info->memoryOffset>mi->size||
+               info->memorySize>mi->size-info->memoryOffset||
+               mi->optimalImageMemoryRanges.size()!=1||!mi->bufferMemoryRanges.empty())
+                return VK_ERROR_VALIDATION_FAILED_EXT;
+            auto range=mi->optimalImageMemoryRanges.find(image);
+            if(range==mi->optimalImageMemoryRanges.end()||range->second.offset!=info->memoryOffset||
+               range->second.size!=info->memorySize)
+                return VK_ERROR_VALIDATION_FAILED_EXT;
+            pin->images[i]=image;pin->memory[i]=memory;
+            source.images[i]={image,ci.format,info->layout};
+        }
+        // Actual identities remain in decoder maps while submitted. Native
+        // destroy/free paths drain the corresponding copy before erasing them.
+        source.sourcePin=pin;
+        auto* physical=gfxstream::base::find(mPhysdevInfo,d->physicalDevice);
+        if(!physical||!m_vk||!m_vk->vkGetInstanceProcAddr)return VK_ERROR_FEATURE_NOT_PRESENT;
+        RenderInputCopyContext ctx{physical->instance,d->physicalDevice,device,queue,
+            q->queueFamilyIndex,m_vk->vkGetInstanceProcAddr,true,true,true};
+        std::lock_guard<std::mutex> queueLock(*q->queueMutex);
+        auto copy=submitRenderInputCopy(ctx,source,d->renderInputSession);
+        if(!copy)return VK_NOT_READY;
+        d->renderInputPin=std::move(pin);d->renderInputCopy=std::move(copy);
+        const auto lease=d->renderInputCopy->lease();
+        if(!observer->authorizeExplicitRenderer(d->renderInputOwner,o.device,lease->adapter,lease->queueFamily) ||
+           !observer->acceptsRenderer(owner,o.device) ||
+           !observer->registerExplicitRendererInput(owner,o.device,o.queue,o.presentImage,
+                    metadata.epoch,metadata.frame,lease,lease->cancelUnpublished)) {
+            lease->cancelUnpublished();
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        return VK_SUCCESS;
+#else
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     }
 
     VkResult on_vkQueueSignalReleaseImageANDROID(gfxstream::base::BumpPool* pool,
@@ -10274,6 +10459,15 @@ class VkDecoderGlobalState::Impl {
         return pSubmit.pSignalSemaphoreInfos[i].value;
     }
 
+#ifdef _WIN32
+    static bool renderInputSignalScope(const VkSubmitInfo& s,uint32_t i) {
+        const auto* timeline=vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&s);
+        return timeline&&i<timeline->signalSemaphoreValueCount;
+    }
+    static bool renderInputSignalScope(const VkSubmitInfo2& s,uint32_t i) {
+        return (s.pSignalSemaphoreInfos[i].stageMask&VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)!=0;
+    }
+#endif
     template <typename VkSubmitInfoType>
     VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                               Boxed<VkQueue> boxed_queue, uint32_t submitCount,
@@ -10524,6 +10718,9 @@ class VkDecoderGlobalState::Impl {
                     }
                 }
             }
+#ifdef _WIN32
+            const auto* renderInputDevice=gfxstream::base::find(mDeviceInfo,device);
+#endif
             // Update latestUse for all wait/signal semaphores, to ensure that they
             // are never asynchronously destroyed before the queue submissions referencing
             // them have completed
@@ -10540,6 +10737,17 @@ class VkDecoderGlobalState::Impl {
                         gfxstream::base::find(mSemaphoreInfo, getSignalSemaphore(pSubmits[i], j));
                     if (semaphoreInfo) {
                         semaphoreInfo->latestUse = queueCompletedWaitable;
+#ifdef _WIN32
+                        if(semaphoreInfo->isTimelineSemaphore && !sharedQueue && canDispatch &&
+                           renderInputDevice && renderInputDevice->renderInputOwner &&
+                           !semaphoreInfo->renderTimelineImported &&
+                           renderInputSignalScope(pSubmits[i],j)) {
+                            semaphoreInfo->renderProducerQueue=queue;
+                            semaphoreInfo->renderProducerValue=getSignalSemaphoreValue(pSubmits[i],j);
+                        } else {
+                            semaphoreInfo->renderProducerQueue=VK_NULL_HANDLE;
+                        }
+#endif
                     }
                 }
             }
@@ -14070,6 +14278,11 @@ class VkDecoderGlobalState::Impl {
                 return;
             }
 
+#ifdef _WIN32
+            deviceInfo.renderInputCopy.reset();
+            deviceInfo.renderInputPin.reset();
+            deviceInfo.renderInputSession.reset();
+#endif
             LOG_CALLS_VERBOSE("%s: %zu semaphores.", __func__, deviceObjects.semaphores.size());
             for (auto& [semaphore, semaphoreInfo] : deviceObjects.semaphores) {
                 destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore, deviceInfo,
@@ -15081,6 +15294,10 @@ VkResult VkDecoderGlobalState::on_vkWaitSemaphores(gfxstream::base::BumpPool* po
     return mImpl->on_vkWaitSemaphores(pool, apiCallHandle, Boxed<VkDevice>(device), pWaitInfo, timeout);
 }
 
+void VkDecoderGlobalState::invalidateRenderInputTimeline(VkSemaphore semaphore) {
+    mImpl->invalidateRenderInputTimeline(semaphore);
+}
+
 VkResult VkDecoderGlobalState::on_vkSignalSemaphore(gfxstream::base::BumpPool* pool,
                                                    VkSnapshotApiCallHandle apiCallHandle,
                                                    VkDevice device,
@@ -15617,6 +15834,10 @@ VkResult VkDecoderGlobalState::on_vkAcquireImageANDROID(gfxstream::base::BumpPoo
                                                         VkFence fence) {
     return mImpl->on_vkAcquireImageANDROID(pool, apiCallHandle, Boxed<VkDevice>(device), image, nativeFenceFd,
                                            semaphore, fence);
+}
+
+VkResult VkDecoderGlobalState::onModavdSubmitRenderInputs(const ProcessResources* owner,const uint8_t* bytes,size_t length) {
+    return mImpl->onModavdSubmitRenderInputs(owner,bytes,length);
 }
 
 VkResult VkDecoderGlobalState::on_vkQueueSignalReleaseImageANDROID(
