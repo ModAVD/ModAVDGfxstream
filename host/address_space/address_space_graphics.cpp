@@ -38,6 +38,7 @@ namespace {
 
 std::atomic<uint64_t> sAsgNotifyAvailableCount{0};
 std::atomic<uint64_t> sAsgAwakeSleepCount{0};
+std::atomic<uint64_t> sAsgAwakeShortSpinCount{0};
 std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
 
 constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
@@ -87,8 +88,10 @@ uint32_t asgAwakeSpinUs() {
 #endif
 }
 
-void asgAwakeNoteSleep() {
-    if (asgStatsEnabled()) sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
+void asgAwakeNoteSleep(bool spinCutShort) {
+    if (!asgStatsEnabled()) return;
+    sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
+    if (spinCutShort) sAsgAwakeShortSpinCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 void asgAwakeNoteRecheckHit() {
@@ -107,6 +110,7 @@ void asgStatsMaybeLog() {
     static std::atomic<uint64_t> sLastLogUs{0};
     static std::atomic<uint64_t> sLastPings{0};
     static std::atomic<uint64_t> sLastSleeps{0};
+    static std::atomic<uint64_t> sLastShortSpins{0};
     static std::atomic<uint64_t> sLastRecheckHits{0};
 
     const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
@@ -126,9 +130,12 @@ void asgStatsMaybeLog() {
 
     const uint64_t pings = sAsgNotifyAvailableCount.load(std::memory_order_relaxed);
     const uint64_t sleeps = sAsgAwakeSleepCount.load(std::memory_order_relaxed);
+    const uint64_t shortSpins = sAsgAwakeShortSpinCount.load(std::memory_order_relaxed);
     const uint64_t recheckHits = sAsgAwakeRecheckHitCount.load(std::memory_order_relaxed);
     const uint64_t dPings = pings - sLastPings.exchange(pings, std::memory_order_relaxed);
     const uint64_t dSleeps = sleeps - sLastSleeps.exchange(sleeps, std::memory_order_relaxed);
+    const uint64_t dShortSpins =
+        shortSpins - sLastShortSpins.exchange(shortSpins, std::memory_order_relaxed);
     const uint64_t dRecheckHits =
         recheckHits - sLastRecheckHits.exchange(recheckHits, std::memory_order_relaxed);
     if (dPings == 0 && dSleeps == 0 && dRecheckHits == 0) {
@@ -136,11 +143,12 @@ void asgStatsMaybeLog() {
     }
 
     GFXSTREAM_WARNING("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
-                   "spin_us=%u",
+                   "short_spins=%llu spin_us=%u",
                    static_cast<unsigned long long>((nowUs - lastUs) / 1000),
                    static_cast<unsigned long long>(dPings),
                    static_cast<unsigned long long>(dSleeps),
-                   static_cast<unsigned long long>(dRecheckHits), asgAwakeSpinUs());
+                   static_cast<unsigned long long>(dRecheckHits),
+                   static_cast<unsigned long long>(dShortSpins), asgAwakeSpinUs());
 }
 
 struct AllocationCreateInfo {

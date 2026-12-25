@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gfxstream/host/address_space_graphics_types.h"
+#include "gfxstream/host/asg_awake.h"
 #include "gfxstream/host/iostream.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/address_space_graphics_types.h"
@@ -96,6 +97,7 @@ class RingStream final : public IOStream {
 
     const size_t mInitialBufSize;
     const uint32_t mAwakeSpinUs;
+    host::AsgSpinBudget mSpinBudget{mAwakeSpinUs};
     uint32_t mBufSize = 0;
 
     // The number of times this RingStream should attempt reading

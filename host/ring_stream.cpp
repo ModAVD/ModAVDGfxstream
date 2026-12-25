@@ -298,6 +298,16 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
 
     uint64_t awakeStartUs = 0;
     uint32_t awakeSpins = 0;
+    // When the awake reader found the rings empty, 0 while they are not, and whether it
+    // has slept since then.
+    uint64_t gapStartUs = 0;
+    bool sleptInGap = false;
+    auto endGap = [&]() {
+        if (!gapStartUs) return;
+        mSpinBudget.noteGap(gfxstream::base::getHighResTimeUs() - gapStartUs, sleptInGap);
+        gapStartUs = 0;
+        sleptInGap = false;
+    };
     auto publishState = [&](asg_host_state state) {
         if (mAwakeSpinUs) {
             __atomic_store_n(&mContext.to_host->state, static_cast<uint32_t>(state), __ATOMIC_RELEASE);
@@ -372,6 +382,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
 
         if (ringAvailable) {
             awakeSpins = 0;
+            endGap();
             inLargeXfer = false;
             uint32_t transferMode =
                 mContext.ring_config->transfer_mode;
@@ -394,6 +405,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             }
         } else if (ringLargeXferAvailable) {
             awakeSpins = 0;
+            endGap();
             type3Read(ringLargeXferAvailable,
                       &count, &current, ptrEnd);
             inLargeXfer = true;
@@ -414,7 +426,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             }
 
             if (mAwakeSpinUs) {
-                if (!awakeSpins) awakeStartUs = gfxstream::base::getHighResTimeUs();
+                if (!awakeSpins) {
+                    awakeStartUs = gfxstream::base::getHighResTimeUs();
+                    if (!gapStartUs) gapStartUs = awakeStartUs;
+                }
                 ++awakeSpins;
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
                 if (awakeSpins & 1023) {
@@ -426,7 +441,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 std::this_thread::yield();
 #endif
                 if ((awakeSpins & 31) ||
-                    gfxstream::base::getHighResTimeUs() - awakeStartUs < mAwakeSpinUs) {
+                    gfxstream::base::getHighResTimeUs() - awakeStartUs < mSpinBudget.limitUs()) {
                     continue;
                 }
                 awakeSpins = 0;
@@ -475,8 +490,9 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 }
                 // Compare both modes with the same notification and sleep counters.
                 // With diagnostics off these helpers leave the original wait unchanged.
-                host::asgAwakeNoteSleep();
+                host::asgAwakeNoteSleep(mSpinBudget.limitUs() < mAwakeSpinUs);
                 host::asgStatsMaybeLog();
+                sleptInGap = true;
 
                 bool sleeping = false;
                 do {

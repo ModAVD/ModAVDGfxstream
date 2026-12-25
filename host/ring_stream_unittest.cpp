@@ -202,6 +202,132 @@ TEST(RingStreamAwakeTest, DataOfAForgottenPingIsFoundBeforeSleeping) {
     EXPECT_EQ(forgotten, 2);
 }
 
+constexpr uint32_t kShortSpinUs = AsgSpinBudget::kShortUs;
+
+AsgSpinBudget MakeShortBudget(uint32_t fullUs) {
+    AsgSpinBudget budget(fullUs);
+    for (int i = 0; i < 16; ++i) budget.noteGap(10000, true);
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+    return budget;
+}
+
+TEST(AsgSpinBudgetTest, FullSpinUntilMostGapsOutlastIt) {
+    AsgSpinBudget budget(200);
+    for (int i = 0; i < 9; ++i) {
+        EXPECT_EQ(budget.limitUs(), 200u) << i;
+        budget.noteGap(10000, true);
+    }
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+}
+
+TEST(AsgSpinBudgetTest, FullSpinAgainWhenItCoversHalfOfTheGaps) {
+    AsgSpinBudget budget = MakeShortBudget(200);
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(budget.limitUs(), kShortSpinUs) << i;
+        budget.noteGap(i % 2 ? 150 : kShortSpinUs, true);
+    }
+    EXPECT_EQ(budget.limitUs(), 200u);
+
+    // One long gap for each one that the full spin covers, as at the end of a frame.
+    for (int i = 0; i < 100; ++i) {
+        budget.noteGap(10000, true);
+        budget.noteGap(150, false);
+        EXPECT_EQ(budget.limitUs(), 200u) << i;
+    }
+}
+
+TEST(AsgSpinBudgetTest, ManyShortGapsKeepTheFullSpin) {
+    AsgSpinBudget budget(200);
+    for (int i = 0; i < 1000; ++i) {
+        budget.noteGap(i % 10 ? 60 + i % 140 : 16000, i % 10 == 0);
+        EXPECT_EQ(budget.limitUs(), 200u) << i;
+    }
+}
+
+TEST(AsgSpinBudgetTest, GapsThatBothSpinsCoverDoNotCount) {
+    AsgSpinBudget budget(200);
+    for (int i = 0; i < 9; ++i) {
+        for (int j = 0; j < 100; ++j) budget.noteGap(kShortSpinUs, false);
+        budget.noteGap(10000, true);
+    }
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+}
+
+TEST(AsgSpinBudgetTest, WakeUpTimeCountsOnlyAfterTheShortSpin) {
+    // The gap may have lasted 200 us, the wake-up the rest.
+    AsgSpinBudget budget = MakeShortBudget(200);
+    for (int i = 0; i < 8; ++i) budget.noteGap(200 + AsgSpinBudget::kWakeUs, true);
+    EXPECT_EQ(budget.limitUs(), 200u);
+    // But the full spin does not get to its end.
+    for (int i = 0; i < 9; ++i) budget.noteGap(201, true);
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+
+    // Longer than any wake-up explains.
+    for (int i = 0; i < 100; ++i) budget.noteGap(200 + AsgSpinBudget::kWakeUs + 1, true);
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+}
+
+TEST(AsgSpinBudgetTest, LongGapsCountAsLongAlsoIfTheReaderNeverSlept) {
+    AsgSpinBudget budget(200);
+    for (int i = 0; i < 9; ++i) budget.noteGap(201, false);
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+    for (int i = 0; i < 100; ++i) budget.noteGap(10000, false);
+    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
+    for (int i = 0; i < 8; ++i) budget.noteGap(200, false);
+    EXPECT_EQ(budget.limitUs(), 200u);
+}
+
+TEST(AsgSpinBudgetTest, SmallSpinsAreUsedAsTheyAre) {
+    for (const uint32_t us : {0u, 1u, kShortSpinUs}) {
+        AsgSpinBudget budget(us);
+        for (int i = 0; i < 100; ++i) {
+            EXPECT_EQ(budget.limitUs(), us);
+            budget.noteGap(10000, true);
+        }
+    }
+}
+
+TEST(RingStreamAwakeTest, SpinFollowsTheGaps) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kFullSpin = std::chrono::milliseconds(20);
+    std::vector<char> ring(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> aux(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    auto guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
+    std::chrono::milliseconds sleep{0};
+    Clock::time_point start;
+    Clock::duration spin;
+    // Plays the guest: writes something |sleep| after the reader went to sleep.
+    info.callbacks.onUnavailableRead = [&] {
+        spin = Clock::now() - start;
+        if (sleep.count()) std::this_thread::sleep_for(sleep);
+        const struct asg_type1_xfer xfer = {0, 8};
+        EXPECT_EQ(ring_buffer_write(guest.to_host, &xfer, sizeof(xfer), 1), 1);
+        return AsgOnUnavailableReadStatus::kContinue;
+    };
+    RingStream stream(info, 4096, std::chrono::microseconds(kFullSpin).count());
+    const auto nextSpin = [&] {
+        char buf[64] = {};
+        start = Clock::now();
+        EXPECT_EQ(stream.read(buf, sizeof(buf)), 8u);
+        return spin;
+    };
+
+    for (int i = 0; i < 9; ++i) EXPECT_GT(nextSpin(), kFullSpin / 2) << i;
+    // The gaps are longer than the full spin. A busy machine can stretch many of the spins,
+    // but not all of them.
+    sleep = 2 * kFullSpin;
+    int gaps = 1;
+    while (nextSpin() > kFullSpin / 2 && gaps < 100) ++gaps;
+    EXPECT_LT(gaps, 100);
+    // Now they are shorter, although the reader still sleeps in them.
+    sleep = std::chrono::milliseconds(0);
+    gaps = 1;
+    while (nextSpin() < kFullSpin / 2 && gaps < 100) ++gaps;
+    EXPECT_LT(gaps, 100);
+}
+
 // One ASG context whose guest can disappear at any point, and the thread that works on its
 // RingStream. That thread shares ownership, so a test can leave it behind if it never finishes.
 struct ExitTestContext {

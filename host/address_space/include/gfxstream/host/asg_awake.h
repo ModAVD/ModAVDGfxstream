@@ -22,7 +22,8 @@
 //
 // ANDROID_EMU_ASG_AWAKE_SPIN_US=N: spin up to N microseconds on an empty ring
 //   before going to sleep. Not set: kAsgAwakeSpinUsDefault (on). 0 keeps the
-//   stock behavior (off).
+//   stock behavior (off). A stream that mostly sleeps anyway spins less, see
+//   AsgSpinBudget.
 // ANDROID_EMU_ASG_STATS=1: log the spin setting and ping / sleep counters at WARNING
 //   (prefix "asg-awake:"), including when spin is 0. Reports use 5-second windows.
 // Both are read once per process.
@@ -74,8 +75,44 @@ bool asgMayBlockAfterPublishing(uint32_t* state, uint32_t needNotify,
     return !hasPendingData();
 }
 
-// The consumer is entering onUnavailableRead().
-void asgAwakeNoteSleep();
+// How long one stream spins on an empty ring. A spin that ends in a sleep anyway is
+// pure loss, so a stream whose gaps mostly outlast the full spin only spins for a
+// moment. Used by the reading thread alone.
+class AsgSpinBudget {
+  public:
+    // Long enough for the pauses inside a burst of commands.
+    static constexpr uint32_t kShortUs = 50;
+    // How much longer than it was a gap may look because the thread had to wake up.
+    static constexpr uint32_t kWakeUs = 100;
+
+    explicit AsgSpinBudget(uint32_t fullUs) : mFullUs(fullUs) {}
+
+    uint32_t limitUs() const {
+        return mFullUs <= kShortUs || __builtin_popcount(mCovered) >= kGaps / 2 ? mFullUs
+                                                                               : kShortUs;
+    }
+
+    // A gap ended after |us|; |slept| if the thread went to sleep in it.
+    void noteGap(uint64_t us, bool slept) {
+        if (!slept && us <= kShortUs) return;  // Both spins cover it.
+        // The full spin was too short if the thread slept after it. After the short one only
+        // the length of the gap can tell. The same goes for a gap without a sleep: on a busy
+        // host the thread can lose the CPU while it spins and find the data much later.
+        const bool covered = slept ? limitUs() < mFullUs && us <= uint64_t{mFullUs} + kWakeUs
+                                   : us <= mFullUs;
+        mCovered = static_cast<uint16_t>(mCovered << 1 | (covered ? 1 : 0));
+    }
+
+  private:
+    static constexpr int kGaps = 16;
+
+    const uint32_t mFullUs;
+    // Whether the full spin covers each of the last kGaps gaps. Starts with the full spin.
+    uint16_t mCovered = 0xffff;
+};
+
+// The consumer is entering onUnavailableRead(), perhaps after less than the full spin.
+void asgAwakeNoteSleep(bool spinCutShort);
 // The consumer found data in the pre-sleep recheck and did not block.
 void asgAwakeNoteRecheckHit();
 // One ASG_NOTIFY_AVAILABLE ping was received (when diagnostics are enabled).
