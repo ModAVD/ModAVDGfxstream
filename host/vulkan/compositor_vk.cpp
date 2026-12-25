@@ -27,6 +27,7 @@
 #include "compositor_vertex_shader.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/tracing.h"
+#include "gfxstream/system/System.h"
 #include "vk_format_utils.h"
 #include "vk_utils.h"
 
@@ -1214,6 +1215,13 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
     compositionVk->targetRenderPass = renderPassIt->second;
     compositionVk->targetFramebuffer = targetImageRenderTarget->m_vkFramebuffer;
 
+#ifdef _WIN32
+    // Android 17 Ranchu HostFrameComposer (AOSP e0d4777e) sends the
+    // average of plane alpha and brightness. Only undo it for a single
+    // full-screen, premultiplied black dim layer at normal brightness.
+    static const bool mixedDimAlpha =
+        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_RANCHU_MIXED_DIM_ALPHA") == "1";
+#endif
     for (const CompositionRequestLayerVk& layer : compositionRequest.layers) {
         uint32_t sourceImageWidth = 0;
         uint32_t sourceImageHeight = 0;
@@ -1315,6 +1323,24 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
                 break;
         }
 
+        float alpha = layer.props.alpha;
+#ifdef _WIN32
+        const auto& p = layer.props;
+        if (mixedDimAlpha && p.composeMode == HWC2_COMPOSITION_SOLID_COLOR &&
+            p.blendMode == HWC2_BLEND_MODE_PREMULTIPLIED && p.cbHandle == 0 &&
+            !p.color.r && !p.color.g && !p.color.b && p.color.a == 255 &&
+            alpha >= 0.5f && alpha < 1.0f && p.transform == HWC_TRANSFORM_NONE &&
+            !posRect.left && !posRect.top && posRect.right == static_cast<int>(targetWidth) &&
+            posRect.bottom == static_cast<int>(targetHeight) &&
+            &layer != &compositionRequest.layers.front() && &layer != &compositionRequest.layers.back() &&
+            std::none_of(compositionRequest.layers.begin(), compositionRequest.layers.end(),
+                         [&layer](const auto& other) {
+                             return &other != &layer &&
+                                    other.props.composeMode == HWC2_COMPOSITION_SOLID_COLOR;
+                         })) {
+            alpha = 2.0f * alpha - 1.0f;
+        }
+#endif
         DescriptorSetContents descriptorSetContents =
             {
                 .binding1 =
@@ -1333,9 +1359,7 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
                         // TODO(b/420586022): Support color transformation on host composition
                         .colorTransform = glm::mat4(1.0f),
                         .mode = glm::uvec4(static_cast<uint32_t>(layer.props.composeMode), 0, 0, 0),
-                        .alpha =
-                            glm::vec4(layer.props.alpha, layer.props.alpha, layer.props.alpha,
-                                      layer.props.alpha),
+                        .alpha = glm::vec4(alpha),
                     },
             };
 
