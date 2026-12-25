@@ -45,7 +45,12 @@ cc_library(
 
 cc_test(
     name = "modavd_astc_policy_tests",
-    srcs = ["astc_bc3_policy_unittest.cpp"],
+    srcs = [
+        "astc_bc3_policy_unittest.cpp",
+        "shaders/decompression_shaders.h",
+        "testing/astc_to_bc7_reference.h",
+        "testing/bc7_split_vectors.h",
+    ],
     copts = GFXSTREAM_HOST_COPTS,
     local_defines = GFXSTREAM_HOST_DEFINES,
     linkopts = GFXSTREAM_HOST_LINKOPTS,

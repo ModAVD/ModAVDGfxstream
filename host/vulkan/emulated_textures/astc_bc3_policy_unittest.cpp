@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 / BC7 decision and encoder.
+// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 / BC7 decision and encoders.
 
 #include <gtest/gtest.h>
 
@@ -22,10 +22,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "emulated_textures/astc_bc3_stats.h"
+#include "emulated_textures/shaders/decompression_shaders.h"
+#include "emulated_textures/testing/astc_to_bc7_reference.h"
+#include "emulated_textures/testing/bc7_split_vectors.h"
 
 namespace gfxstream {
 namespace host {
@@ -812,6 +818,183 @@ TEST(AstcToBc3Encoder, EdgeBlockRepeatsTheLastColumn) {
     }
     EXPECT_EQ(worstClamped, 0u);
     EXPECT_GT(worstUnclamped, 32u);
+}
+
+// Encodes and decodes a block with the BC7 encoder of shaders/astc_to_bc7.comp, transcribed to C++.
+// The error must be the one that the encoder expected: then every bit is where it belongs.
+bc7::Texels bc7RoundTrip(const bc7::Texels& in, std::set<int>* modes = nullptr) {
+    uint32_t expected = 0;
+    bc7::Texels out{};
+    const int mode = bc7::decodeBlock(bc7::encodeBlock(in, &expected), &out);
+    EXPECT_GE(mode, 0);
+    if (modes) modes->insert(mode);
+    uint32_t error = 0;
+    for (int t = 0; t < 16; ++t)
+        for (int c = 0; c < 4; ++c) error += (out[t][c] - in[t][c]) * (out[t][c] - in[t][c]);
+    EXPECT_EQ(error, expected) << "mode " << mode;
+    return out;
+}
+
+uint32_t maxAbsDiff(const bc7::Texels& a, const bc7::Texels& b) {
+    uint32_t m = 0;
+    for (int t = 0; t < 16; ++t)
+        for (int c = 0; c < 4; ++c)
+            m = std::max(m, std::max(a[t][c], b[t][c]) - std::min(a[t][c], b[t][c]));
+    return m;
+}
+
+uint32_t randomByte(uint32_t* seed) { return lcg(seed) >> 24; }
+bc7::UVec4 randomTexel(uint32_t* seed) {
+    return {randomByte(seed), randomByte(seed), randomByte(seed), randomByte(seed)};
+}
+
+TEST(AstcToBc7Encoder, ConstantBlocksAreExact) {
+    for (uint32_t v = 0; v < 256; ++v) {
+        bc7::Texels t;
+        t.fill({v, 255 - v, v ^ 0x55, v * 7 % 256});
+        EXPECT_EQ(bc7RoundTrip(t), t) << v;
+    }
+}
+
+TEST(AstcToBc7Encoder, FullyOpaqueAndFullyTransparentBlocksStaySo) {
+    uint32_t seed = 5;
+    std::set<int> modes;
+    for (int n = 0; n < 4000; ++n) {
+        const uint32_t alpha = n % 2 ? 255 : 0;
+        const uint32_t range = 1 + randomByte(&seed);  // from flat blocks to noise
+        bc7::Texels t;
+        for (auto& texel : t) {
+            texel = randomTexel(&seed);
+            for (int c = 0; c < 3; ++c) texel[c] = 128 + texel[c] * range / 256 - range / 2;
+            texel[3] = alpha;
+        }
+        for (const auto& texel : bc7RoundTrip(t, &modes)) EXPECT_EQ(texel[3], alpha);
+        // Two colors with only odd (or even) values: a p-bit that suits them is wrong for alpha.
+        const uint32_t lowBit = 1 - alpha % 2;
+        for (auto& texel : t) {
+            texel = t[lcg(&seed) >> 31];
+            for (int c = 0; c < 3; ++c) texel[c] = (texel[c] & ~1u) | lowBit;
+        }
+        for (const auto& texel : bc7RoundTrip(t, &modes)) EXPECT_EQ(texel[3], alpha);
+    }
+    EXPECT_EQ(modes, (std::set<int>{1, 4, 5, 6, 7}));  // every mode was checked
+}
+
+// The texels of an ASTC block with one partition and one weight plane.
+TEST(AstcToBc7Encoder, OneLineInRgbaIsAlmostLossless) {
+    uint32_t seed = 9;
+    for (int n = 0; n < 4000; ++n) {
+        const auto e0 = randomTexel(&seed), e1 = randomTexel(&seed);
+        bc7::Texels t;
+        for (auto& texel : t) {
+            const uint32_t w = lcg(&seed) >> 28 << 2;
+            for (int c = 0; c < 4; ++c) texel[c] = (e0[c] * (64 - w) + e1[c] * w + 32) >> 6;
+        }
+        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 255u / 15 / 2);  // half of one of 15 steps
+    }
+}
+
+// The texels of an ASTC block with two weight planes, for each channel that can be the separate
+// one.
+TEST(AstcToBc7Encoder, SeparateChannelKeepsItsOwnValues) {
+    uint32_t seed = 13;
+    for (int n = 0; n < 4000; ++n) {
+        const auto e0 = randomTexel(&seed), e1 = randomTexel(&seed);
+        bc7::Texels t;
+        for (auto& texel : t) {
+            texel = lcg(&seed) >> 31 ? e0 : e1;
+            texel[n % 4] = lcg(&seed) >> 31 ? e0[n % 4] : e1[n % 4];
+        }
+        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 4u);  // rounded endpoints, no missing colors
+    }
+}
+
+// The decoder, and with it the C++ tables, against blocks that another decoder has decoded.
+TEST(Bc7Tables, DecoderAgreesWithMesaForEverySplit) {
+    for (uint32_t splitId = 0; splitId < 64; ++splitId) {
+        const auto& v = bc7::kSplitVectors[splitId];
+        const bc7::Block block = {v.block[0], v.block[1], v.block[2], v.block[3]};
+        const int mode = splitId % 2 ? 7 : 1;
+        ASSERT_EQ(block[0] >> (mode + 1) & 63, splitId);
+        bc7::Texels texels;
+        ASSERT_EQ(bc7::decodeBlock(block, &texels), mode);
+        for (int t = 0; t < 16; ++t) {
+            const auto& c = texels[t];
+            EXPECT_EQ(c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24, v.texels[t])
+                << "split " << splitId << " texel " << t;
+        }
+    }
+}
+
+// The arrays of 32-bit constants in a SPIR-V module.
+std::vector<std::vector<uint32_t>> constantArrays(const uint32_t* code, size_t numWords) {
+    constexpr uint32_t kOpConstant = 43, kOpConstantComposite = 44;
+    constexpr size_t kHeaderWords = 5;
+    std::map<uint32_t, uint32_t> constants;
+    std::vector<std::vector<uint32_t>> arrays;
+    for (size_t i = kHeaderWords, length; i < numWords; i += length) {
+        const uint32_t opcode = code[i] & 0xffff;
+        length = code[i] >> 16;
+        if (length == 0 || i + length > numWords) break;
+        if (opcode == kOpConstant && length == 4) constants[code[i + 2]] = code[i + 3];
+        if (opcode != kOpConstantComposite) continue;
+        std::vector<uint32_t> values;
+        for (size_t k = i + 3; k < i + length; ++k) {
+            const auto it = constants.find(code[k]);
+            if (it != constants.end()) values.push_back(it->second);
+        }
+        if (values.size() == length - 3) arrays.push_back(values);
+    }
+    return arrays;
+}
+
+// The tables in the compiled shader against the C++ ones.
+TEST(Bc7Tables, CompiledShaderHasTheSameTables) {
+    const auto arrays = constantArrays(decompression_shaders::AstcToBc7_2D,
+                                       std::size(decompression_shaders::AstcToBc7_2D));
+    std::vector<uint32_t> subsets;  // the shader packs two of them into 32 bits
+    for (int i = 0; i < 64; i += 2) {
+        subsets.push_back(bc7::kSubsets[i] | bc7::kSubsets[i + 1] << 16);
+    }
+    const std::vector<uint32_t> anchors(std::begin(bc7::kSecondAnchor),
+                                        std::end(bc7::kSecondAnchor));
+    EXPECT_EQ(std::count(arrays.begin(), arrays.end(), subsets), 1);
+    EXPECT_EQ(std::count(arrays.begin(), arrays.end(), anchors), 1);
+}
+
+// Two lines that have nothing in common, for every way to split the block.
+TEST(AstcToBc7Encoder, EveryTwoSubsetSplitWorks) {
+    for (uint32_t alpha : {255u, 100u}) {
+        // Values that the indices of mode 1 (3 bits) and mode 7 (2 bits) can give.
+        const uint32_t steps[4] = {0, 140, alpha == 255 ? 40u : 47u, alpha == 255 ? 100u : 93u};
+        for (uint32_t splitId = 0; splitId < 64; ++splitId) {
+            bc7::Texels t;
+            uint32_t count[2] = {};
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint32_t subset = bc7::kSubsets[splitId] >> i & 1;
+                const uint32_t v = steps[(count[subset]++) % 4];
+                t[i] =
+                    subset ? bc7::UVec4{250 - v, 20, v, 255} : bc7::UVec4{10, 20 + v, 240, alpha};
+            }
+            std::set<int> modes;
+            EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t, &modes)), 4u) << splitId;
+            EXPECT_EQ(modes, (std::set<int>{alpha == 255 ? 1 : 7})) << splitId;
+        }
+    }
+}
+
+// The same edge block as for BC3 above.
+TEST(AstcToBc7Encoder, EdgeBlockRepeatsTheLastColumn) {
+    uint32_t seed = 11;
+    for (int n = 0; n < 500; ++n) {
+        const auto c0 = randomTexel(&seed), c1 = randomTexel(&seed);
+        bc7::Texels t;
+        for (uint32_t y = 0; y < 4; ++y) {
+            const auto& color = lcg(&seed) >> 31 ? c0 : c1;
+            for (uint32_t x = 0; x < 4; ++x) t[4 * y + x] = color;
+        }
+        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 1u);
+    }
 }
 
 }  // namespace
