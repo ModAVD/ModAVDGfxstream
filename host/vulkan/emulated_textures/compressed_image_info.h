@@ -36,18 +36,18 @@ class CompressedImageInfo {
     // Static methods
 
     // Returns the format that an image (or a view) of `compFmt` is converted to, if the original
-    // format isn't natively supported by the GPU. `astcBc3` says whether an ASTC image is
-    // transcoded to BC3 (MAS, see astc_bc3_policy.h); it is ignored for ETC2 / EAC. For a view on
-    // an existing image use getOutputFormatForView(), which uses that image's decision.
-    static VkFormat getOutputFormat(VkFormat compFmt, bool astcBc3);
+    // format isn't natively supported by the GPU. `astcOutput` says whether an ASTC image is
+    // transcoded to BC3 or BC7 (MAS, see astc_bc3_policy.h); it is ignored for ETC2 / EAC. For a
+    // view on an existing image use getOutputFormatForView(), which uses that image's decision.
+    static VkFormat getOutputFormat(VkFormat compFmt, AstcOutput astcOutput);
 
     // The same, where there is no image to ask: format queries and render pass attachments.
-    // Use the ordinary decoded format; queries may also intersect the opt-in BC3 path.
+    // Use the ordinary decoded format; queries may also intersect the opt-in BC paths.
     static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
 
-    // With ANDROID_EMU_VK_ASTC_BC3=2 an image of an ASTC format is stored as BC3 or as RGBA8
-    // depending on the image, so format queries have to report only what both support. Returns
-    // the other format to intersect with (the BC3 one), or VK_FORMAT_UNDEFINED when
+    // With ANDROID_EMU_VK_ASTC_BC3=2 or 3 an image of an ASTC format is stored as BC3 / BC7 or as
+    // RGBA8 depending on the image, so format queries have to report only what both support.
+    // Returns the other format to intersect with (the BC one), or VK_FORMAT_UNDEFINED when
     // getOutputFormatWithoutImage() is the only possible output format.
     static VkFormat getOtherOutputFormatWithoutImage(VkFormat compFmt);
 
@@ -148,9 +148,9 @@ class CompressedImageInfo {
     }
     VkImage outputImage() { return mOutputImage; }
     // The format of a view on the output image, for a view of `viewFormat` on the emulated image:
-    // follows this image's decision, since the output image holds BC3 or RGBA8 for all its views.
+    // follows this image's decision, since the output image holds one format for all its views.
     VkFormat getOutputFormatForView(VkFormat viewFormat) const {
-        return getOutputFormat(viewFormat, mAstcBc3.bc3);
+        return getOutputFormat(viewFormat, mAstcBc3.output);
     }
     const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
     // The usage that the guest asked for. The output image has more, see getOutputCreateInfo().
@@ -212,9 +212,9 @@ class CompressedImageInfo {
 
     // The original compressed format of this image. E.g.: VK_FORMAT_ASTC_4x4_UNORM_BLOCK
     VkFormat mCompressedFormat = VK_FORMAT_UNDEFINED;
-    // MAS local (ModAVD/ModAVD#254): whether this (ASTC) image is transcoded to BC3, decided once
-    // from its create info, and the decoder that follows from it. The output format, the shader
-    // and the dispatch are derived from these, so they are declared before mOutputFormat.
+    // MAS local (ModAVD/ModAVD#254): whether this (ASTC) image is transcoded to BC3 / BC7, decided
+    // once from its create info, and the decoder that follows from it. The output format, the
+    // shader and the dispatch are derived from these, so they are declared before mOutputFormat.
     AstcBc3Decision mAstcBc3;
     AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
     AstcBc3StatsEntry mAstcBc3Stats;

@@ -30,7 +30,7 @@ namespace {
 // decompression first, before falling back to GPU decompression.
 static AstcDecoder activeAstcDecoder = AstcDecoder::NewRgb;
 
-// MAS local (ModAVD/ModAVD#254): which ASTC images are transcoded to BC3 instead.
+// MAS local (ModAVD/ModAVD#254): which ASTC images are transcoded to BC3 or BC7 instead.
 static AstcBc3Mode activeAstcBc3Mode = AstcBc3Mode::Off;
 static VkImageFormatProperties activeAstcBc3Limits = {};
 
@@ -62,6 +62,14 @@ DECLARE_SHADER_GROUP(Etc2RGB8);
 DECLARE_SHADER_GROUP(Etc2RGBA8);
 
 #undef DECLARE_SHADER_GROUP
+
+// Only 2D images are transcoded to BC7.
+constexpr ShaderGroup kShaderAstcToBc7{
+    .shader1D = {.code = nullptr, .size = 0},
+    .shader2D = {.code = decompression_shaders::AstcToBc7_2D,
+                 .size = sizeof(decompression_shaders::AstcToBc7_2D)},
+    .shader3D = {.code = nullptr, .size = 0},
+};
 
 // Returns the group of shaders that can decompress a given format, or null if none is found.
 // `astcDecoder` picks the group for ASTC formats.
@@ -102,6 +110,8 @@ const ShaderGroup* getShaderGroup(VkFormat format, AstcDecoder astcDecoder) {
                     return &kShaderAstcToRgb;
                 case AstcDecoder::NewBc3:
                     return &kShaderAstcToBc3;
+                case AstcDecoder::NewBc7:
+                    return &kShaderAstcToBc7;
             }
             return nullptr;
         case VK_FORMAT_EAC_R11_SNORM_BLOCK:
@@ -134,7 +144,7 @@ const ShaderGroup* getShaderGroup(VkFormat format, AstcDecoder astcDecoder) {
 // Returns the shader that can decompress a given image format and type
 const ShaderData* getDecompressionShader(VkFormat format, VkImageType imageType,
                                          AstcDecoder astcDecoder) {
-    if (astcDecoder == AstcDecoder::NewBc3 && imageType != VK_IMAGE_TYPE_2D) return nullptr;
+    if (writesBcBlocks(astcDecoder) && imageType != VK_IMAGE_TYPE_2D) return nullptr;
     const ShaderGroup* group = getShaderGroup(format, astcDecoder);
     if (!group) return nullptr;
 
@@ -160,6 +170,8 @@ const char* string_AstcDecoder(AstcDecoder decoder) {
             return "NewRgb";
         case AstcDecoder::NewBc3:
             return "NewBc3";
+        case AstcDecoder::NewBc7:
+            return "NewBc7";
     }
     return "Unknown";
 }
@@ -343,7 +355,7 @@ bool GpuDecompressionPipeline::initialize() {
     VkComputePipelineCreateInfo computePipelineInfo = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         // CompressedImageInfo::decompress() passes the size of the mip level this way.
-        .flags = isAstc(mCompressedFormat) && mAstcDecoder == AstcDecoder::NewBc3
+        .flags = isAstc(mCompressedFormat) && writesBcBlocks(mAstcDecoder)
                      ? VkPipelineCreateFlags{VK_PIPELINE_CREATE_DISPATCH_BASE_BIT}
                      : 0,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -391,17 +403,21 @@ AstcBc3Decision GpuDecompressionPipelineManager::astcBc3Decision(
 
 // static
 AstcDecoder GpuDecompressionPipelineManager::astcDecoderFor(const AstcBc3Decision& decision) {
-    if (decision.bc3) return AstcDecoder::NewBc3;
-    return activeAstcDecoder == AstcDecoder::NewBc3 ? AstcDecoder::NewRgb : activeAstcDecoder;
+    if (decision.output == AstcOutput::Bc3) return AstcDecoder::NewBc3;
+    if (decision.output == AstcOutput::Bc7) return AstcDecoder::NewBc7;
+    return writesBcBlocks(activeAstcDecoder) ? AstcDecoder::NewRgb : activeAstcDecoder;
 }
 
 // static
-bool GpuDecompressionPipelineManager::astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device) {
+bool GpuDecompressionPipelineManager::astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device,
+                                                            AstcBc3Mode mode) {
     if (!vk || device == VK_NULL_HANDLE) return false;
     GpuDecompressionPipelineManager manager(vk, device);
-    // The safe mode only uses AstcToBc3_2D and the shared decompression layout.
-    const bool built = manager.get(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D,
-                                   AstcDecoder::NewBc3) != nullptr;
+    // These modes only use AstcToBc3_2D or AstcToBc7_2D and the shared decompression layout.
+    const AstcDecoder decoder =
+        mode == AstcBc3Mode::Bc7 ? AstcDecoder::NewBc7 : AstcDecoder::NewBc3;
+    const bool built =
+        manager.get(VK_FORMAT_ASTC_4x4_SRGB_BLOCK, VK_IMAGE_TYPE_2D, decoder) != nullptr;
     manager.clear();
     return built;
 }

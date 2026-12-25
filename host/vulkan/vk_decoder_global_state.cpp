@@ -4977,7 +4977,7 @@ class VkDecoderGlobalState::Impl {
                 createInfo.image = imageInfo->compressInfo->outputImage();
                 // The transcoder needs the storage usage on the output image, for its own views.
                 // This view would inherit it, but BC formats don't support it.
-                if (imageInfo->compressInfo->astcBc3Decision().bc3 &&
+                if (imageInfo->compressInfo->astcBc3Decision().transcoded() &&
                     !vk_find_struct<VkImageViewUsageCreateInfo>(pCreateInfo)) {
                     usageInfo = {
                         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,

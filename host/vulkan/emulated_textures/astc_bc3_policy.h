@@ -14,7 +14,8 @@
 #pragma once
 
 // MAS local (ModAVD/ModAVD#254): which emulated ASTC images the GPU decompression transcodes to
-// BC3 instead of decoding them to RGBA8 (ANDROID_EMU_VK_ASTC_BC3). The decision is made once per
+// BC3 or BC7 instead of decoding them to RGBA8 (ANDROID_EMU_VK_ASTC_BC3). The names say BC3 for the
+// feature as a whole, because that is what it started with. The decision is made once per
 // image, from what vkCreateImage gets, by decideAstcBc3(); CompressedImageInfo keeps the result and
 // derives the output format, the shader and the dispatch from it. Pure functions, no Vulkan calls,
 // so that they can be unit tested.
@@ -24,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace gfxstream {
 namespace host {
@@ -35,6 +37,8 @@ enum class AstcBc3Mode {
     Off = 0,
     // 2, opt-in: transcode only eligible ordinary 2D color textures.
     ColorOnly = 2,
+    // 3, opt-in: transcode the same images to BC7, and also UNORM ones with large blocks.
+    Bc7 = 3,
 };
 
 // The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.
@@ -43,7 +47,7 @@ constexpr AstcBc3Mode kAstcBc3DefaultMode = AstcBc3Mode::Off;
 // Where the requested mode came from; the startup line says it (problem reports go by it).
 enum class AstcBc3ModeSource {
     Default,     // ANDROID_EMU_VK_ASTC_BC3 unset or empty: kAstcBc3DefaultMode
-    Env,         // "0" or "2"
+    Env,         // "0", "2" or "3"
     EnvUnknown,  // any other value: Off (the old behaviour), with a warning
 };
 
@@ -61,12 +65,12 @@ AstcBc3Setting astcBc3SettingFromEnv(const std::string& value);
 //     the RGBA8 the CPU decodes would be copied into the BC3 image; with no emulation there is
 //     nothing to transcode.
 //   - VulkanSnapshots is on (`vulkanSnapshots`): a snapshot saves the output image, and BC
-//     formats have no snapshot transfer info, so BC3 images would come back undefined, and a
+//     formats have no snapshot transfer info, so BC images would come back undefined, and a
 //     snapshot saved with another mode would be read out of step.
 std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots);
 
 // The mode VkEmulation::initFeatures sets: setting.mode, or Off if astcBc3ConfigBlocker() or
-// the host says no. `hostMissing` is only called for mode 2 that the configuration allows
+// the host says no. `hostMissing` is only called for modes 2 and 3 that the configuration allows
 // (it queries the GPU and builds the pipeline) and returns what the host lacks, "" for nothing.
 // `blocker` gets why setting.mode was not used ("" if it was), `hostRefused` whether the host
 // was the reason (logged as a warning).
@@ -83,12 +87,14 @@ std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
 
 // Why an image got the decoder it got. One value per image: the first condition that decided it.
 enum class AstcBc3Reason {
-    NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded to BC3
+    NotAstc,  // ETC2 / EAC (or anything else): their own shaders, never transcoded
     ModeOff,  // mode 0: =0, an unknown value, or the requested mode could not be used here
-    // Mode 2: met every condition.
+    // Modes 2 and 3: met every condition.
     Transcoded,
-    // mode 2, kept RGBA8 because of:
-    UnormFormat,  // ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
+    TranscodedUnorm,  // mode 3 only
+    // modes 2 and 3, kept RGBA8 because of:
+    UnormFormat,  // mode 2: ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
+    UnormSmallBlock,  // mode 3: the same with small blocks, which are used for precise data
     NotImage2D,   // 1D or 3D image
     MultiLayer,   // more than one array layer (cube maps too)
     Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
@@ -97,6 +103,7 @@ enum class AstcBc3Reason {
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
     Samples,
     NoDispatchBase,  // the guest's VkDevice has no vkCmdDispatchBase (below Vulkan 1.1)
+    TooLarge,  // mode 3: more than kAstcBc7MaxTexels
     HostImageLimits,      // more than one sample
 };
 
@@ -116,23 +123,42 @@ struct AstcBc3ImageDesc {
 
 AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo);
 
+// What an emulated ASTC image is stored as.
+enum class AstcOutput { Rgba8, Bc3, Bc7 };
+
+// What the images that `mode` transcodes are stored as, Rgba8 for Off.
+AstcOutput astcBc3ModeOutput(AstcBc3Mode mode);
+
+// Mode 3 keeps larger images as RGBA8. A mip level is transcoded in one dispatch, and how long that
+// takes depends on the number of texels, whatever the shape. BC7 takes about 3 times as long as
+// RGBA8, so up to this size an image keeps the GPU busy for less time than an 8192x8192 one does as
+// RGBA8. Windows resets a GPU that doesn't respond for 2 s, which matters for slow ones.
+constexpr uint64_t kAstcBc7MaxTexels = 4096 * 4096;
+
 struct AstcBc3Decision {
-    bool bc3 = false;
+    AstcOutput output = AstcOutput::Rgba8;
     AstcBc3Reason reason = AstcBc3Reason::NotAstc;
+
+    bool transcoded() const { return output != AstcOutput::Rgba8; }
 };
 
-// Mode 2 accepts only sRGB, optimal 2D, single-layer, single-sample, sampled images
-// without mutable-format, cube, sparse or chained creation requirements. Transfer
+// Modes 2 and 3 accept only optimal 2D, single-layer, single-sample, sampled images
+// without mutable-format, cube, sparse or chained creation requirements, of the formats
+// that astcBc3PossibleForFormat() allows. Transfer
 // usages may be present. The shader clamps partial blocks to the mip dimensions.
 // The bounded host check reuses startup properties, not another host query per image.
 // `hasDispatchBase` is about the VkDevice of the image, which can have a lower version than ours.
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
-                             const VkImageFormatProperties* hostBc3 = nullptr,
-                             bool hasDispatchBase = true);
+                              const VkImageFormatProperties* hostBc = nullptr,
+                              bool hasDispatchBase = true);
 
-// Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
-// image; with ColorOnly an image of such a format can get BC3 or RGBA8, so they have to report
+// Whether some image of `format` can be transcoded in `mode`. Format queries have no
+// image; an image of such a format can get BC3 / BC7 or RGBA8, so they have to report
 // what both support.
+//   - ColorOnly: the SRGB formats.
+//   - Bc7: also the UNORM formats that have at most 3.56 bits per texel (6x6 and 8x5 blocks and
+//     larger ones). What BC7 loses at 8 bits per texel is small next to what ASTC lost already.
+//     The formats with smaller blocks are the ones that are chosen for precise data.
 bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format);
 
 // ASTC LDR formats (the ones the emulation handles).
@@ -143,23 +169,26 @@ inline bool isAstcLdr(VkFormat format) { return isAstcLdrSrgb(format) || isAstcL
 // Block size of an ASTC LDR format, {0, 0} for anything else.
 VkExtent2D astcBlockExtent(VkFormat format);
 
-// The column (or row) the BC3 shader decodes for position `pos` of a mip level `size` pixels
-// wide (or high): astc_to_bc3.comp's decodeRGBA() does texelPos = min(texelPos, mipSize - 1),
-// so the edge blocks repeat the last column / row. `size` is at least 1. The C++ copy exists for
-// the unit tests; keep the two the same.
+// The column (or row) the BC3 and BC7 shaders decode for position `pos` of a mip level `size`
+// pixels wide (or high): their decodeRGBA() does texelPos = min(texelPos, mipSize - 1), so the edge
+// blocks repeat the last column / row. `size` is at least 1. The C++ copy exists for the unit
+// tests; keep the two the same.
 inline uint32_t astcBc3SourceTexel(uint32_t pos, uint32_t size) {
     return pos < size ? pos : size - 1;
 }
 
-// The base Z work group for the dispatch of a mip level. The shader needs the exact size of the
-// level, but only knows the number of ASTC blocks. This is what is missing: how many texels of the
+// The base Z work group for the dispatch of a mip level. The shaders need the exact size of the
+// level, but only know the number of ASTC blocks. This is what is missing: how many texels of the
 // last block are inside of the level, minus 1, in 4 bits each (a block has at most 12x12 texels).
 inline uint32_t astcBc3BaseGroupZ(uint32_t width, uint32_t height, VkExtent2D block) {
     return (width - 1) % block.width | ((height - 1) % block.height) << 4;
 }
 
-// What the host GPU offers that the BC3 path needs, gathered once at startup
-// (VkEmulation::initFeatures) before ANDROID_EMU_VK_ASTC_BC3=2 takes effect.
+// The formats that the images transcoded in `mode` are stored in.
+std::vector<VkFormat> astcBc3OutputFormats(AstcBc3Mode mode);
+
+// What the host GPU offers that a mode needs, gathered once at startup
+// (VkEmulation::initFeatures) before ANDROID_EMU_VK_ASTC_BC3=2 or 3 takes effect.
 struct AstcBc3HostCaps {
     uint32_t instanceApiVersion = 0;  // the instance the emulation created
     uint32_t deviceApiVersion = 0;    // VkPhysicalDeviceProperties::apiVersion
@@ -171,37 +200,43 @@ struct AstcBc3HostCaps {
     // VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize, 0 if not known (no
     // VK_EXT_subgroup_size_control and not Vulkan 1.3). Not known is refused.
     uint32_t minSubgroupSize = 0;
+    uint32_t maxSubgroupSize = 0;       // the same
     bool textureCompressionBC = false;  // VkPhysicalDeviceFeatures, as reported
-    // optimalTilingFeatures of BC3_SRGB and R32G32B32A32_UINT (the write view)
-    VkFormatFeatureFlags bc3SrgbFeatures = 0;
+    // optimalTilingFeatures that all of astcBc3OutputFormats() have, and the ones of
+    // R32G32B32A32_UINT (the write view)
+    VkFormatFeatureFlags bcFeatures = 0;
     VkFormatFeatureFlags rgba32uiFeatures = 0;
-    // vkGetPhysicalDeviceImageFormatProperties() succeeds for the output image as
-    // CompressedImageInfo creates it: 2D, optimal, SAMPLED | TRANSFER_SRC | TRANSFER_DST |
-    // STORAGE, MUTABLE_FORMAT | EXTENDED_USAGE | BLOCK_TEXEL_VIEW_COMPATIBLE.
-    bool bc3SrgbImage = false;
-    VkImageFormatProperties bc3ImageProperties = {};
+    // vkGetPhysicalDeviceImageFormatProperties() succeeds, for all of astcBc3OutputFormats(), for
+    // the output image as CompressedImageInfo creates it: 2D, optimal, SAMPLED | TRANSFER_SRC |
+    // TRANSFER_DST | STORAGE, MUTABLE_FORMAT | EXTENDED_USAGE | BLOCK_TEXEL_VIEW_COMPATIBLE.
+    bool bcImage = false;
+    VkImageFormatProperties bcImageProperties = {};  // the smallest limits of these formats
 };
 
-// Empty if the BC3 path can run on this host in `mode`, otherwise what is missing ("; "
-// separated, for the log line). What astc_to_bc3.comp needs: SPIR-V 1.3 (Vulkan 1.1), the
+// Empty if `mode` can run on this host, otherwise what is missing ("; "
+// separated, for the log line). What the two shaders need: SPIR-V 1.3 (Vulkan 1.1), the
 // GroupNonUniform, GroupNonUniformShuffle and GroupNonUniformClustered capabilities in compute
 // shaders, and subgroups of at least 16 lanes, always (clusters of 16 lanes are one 4x4 block;
 // a driver that may run compute shaders with fewer lanes, minSubgroupSize < 16, is refused too,
 // and so is one that does not say its minimum: no Vulkan 1.3 and no
-// VK_EXT_subgroup_size_control, old drivers). What the output image needs: BC3 sampled with
-// linear filtering, blitted from (the guest blits from the image itself, which is the BC3 one)
-// and copied, BC3 images that can be created STORAGE + EXTENDED_USAGE +
-// BLOCK_TEXEL_VIEW_COMPATIBLE, and R32G32B32A32_UINT storage images. Off needs nothing.
+// VK_EXT_subgroup_size_control, old drivers). Bc7 also refuses subgroups of more than 64 lanes,
+// which a workgroup of 64 cannot fill. What the output image needs: BC3 or BC7 sampled with linear
+// filtering, blitted from (the guest blits from the image itself, which is the BC one) and copied,
+// BC images that can be created STORAGE + EXTENDED_USAGE + BLOCK_TEXEL_VIEW_COMPATIBLE, and
+// R32G32B32A32_UINT storage images. Off needs nothing.
 std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& caps);
 
-// The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB /
-// R8G8B8A8_SRGB for a color texture, R8G8B8A8_UNORM for a UNORM texture. Other formats are unchanged.
-VkFormat astcOutputFormat(VkFormat format, bool bc3);
+// The format an emulated ASTC image (or a view of `format` on it) is stored in: BC3_SRGB, BC7_SRGB
+// or R8G8B8A8_SRGB for a color texture, BC7_UNORM or R8G8B8A8_UNORM for a UNORM texture (never
+// BC3). Other formats are unchanged.
+VkFormat astcOutputFormat(VkFormat format, AstcOutput output);
 
+// The BC format that `mode` uses, for log lines: "BC3_SRGB" or "BC7".
+const char* astcBc3FormatName(AstcBc3Mode mode);
 const char* string_AstcBc3Mode(AstcBc3Mode mode);
 const char* string_AstcBc3Reason(AstcBc3Reason reason);
 
-// Parses an explicit ANDROID_EMU_VK_ASTC_BC3 value: "0" gives Off, "2" ColorOnly.
+// Parses an explicit ANDROID_EMU_VK_ASTC_BC3 value: "0" gives Off, "2" ColorOnly, "3" Bc7.
 // Returns false (and sets Off) for anything else, the empty string too: unset is not a value,
 // astcBc3SettingFromEnv() turns it into kAstcBc3DefaultMode.
 bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode);

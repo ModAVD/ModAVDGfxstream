@@ -31,7 +31,11 @@ struct ShaderData {
     const size_t size;     // size of the code in bytes
 };
 
-enum class AstcDecoder { Old, NewRgb, NewBc3 };
+enum class AstcDecoder { Old, NewRgb, NewBc3, NewBc7 };
+// The decoders that write BC blocks: 2D only, and they need the size of the mip level.
+inline bool writesBcBlocks(AstcDecoder decoder) {
+    return decoder == AstcDecoder::NewBc3 || decoder == AstcDecoder::NewBc7;
+}
 const char* string_AstcDecoder(AstcDecoder);
 
 // Holds the Vulkan resources for the GPU decompression pipeline of a given emulated texture format.
@@ -93,15 +97,15 @@ class GpuDecompressionPipelineManager {
     static AstcBc3Mode astcBc3Mode();
     AstcBc3Decision astcBc3Decision(const VkImageCreateInfo& createInfo) const;
 
-    // The decoder of an ASTC image: NewBc3 if decideAstcBc3() said BC3 for it, the default decoder
-    // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
+    // The decoder of an ASTC image: NewBc3 or NewBc7 if decideAstcBc3() said so for it, the default
+    // decoder (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
     static AstcDecoder astcDecoderFor(const AstcBc3Decision& decision);
 
-    // MAS local (ModAVD/ModAVD#254): builds the 2D AstcToBc3 pipeline (the one mode 2 uses) once
-    // on `device` and destroys it again. False if the driver does not build it: the host check
-    // (astcBc3MissingHostSupport) only looks at what the driver reports, and a BC3 image whose
-    // pipeline fails is never decoded. Called once at startup, before any BC3 image.
-    static bool astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device);
+    // MAS local (ModAVD/ModAVD#254): builds the 2D pipeline that `mode` uses (AstcToBc3 or
+    // AstcToBc7) once on `device` and destroys it again. False if the driver does not build it: the
+    // host check (astcBc3MissingHostSupport) only looks at what the driver reports, and a BC image
+    // whose pipeline fails is never decoded. Called once at startup, before any BC image.
+    static bool astcBc3PipelineBuilds(VulkanDispatch* vk, VkDevice device, AstcBc3Mode mode);
 
     GpuDecompressionPipelineManager(VulkanDispatch* vk, VkDevice device);
 

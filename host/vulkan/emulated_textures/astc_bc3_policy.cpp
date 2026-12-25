@@ -111,10 +111,40 @@ VkExtent2D astcBlockExtent(VkFormat format) {
     }
 }
 
-VkFormat astcOutputFormat(VkFormat format, bool bc3) {
-    if (isAstcLdrSrgb(format)) return bc3 ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_R8G8B8A8_SRGB;
-    if (isAstcLdrUnorm(format)) return VK_FORMAT_R8G8B8A8_UNORM;
+AstcOutput astcBc3ModeOutput(AstcBc3Mode mode) {
+    switch (mode) {
+        case AstcBc3Mode::Off:
+            break;
+        case AstcBc3Mode::ColorOnly:
+            return AstcOutput::Bc3;
+        case AstcBc3Mode::Bc7:
+            return AstcOutput::Bc7;
+    }
+    return AstcOutput::Rgba8;
+}
+
+VkFormat astcOutputFormat(VkFormat format, AstcOutput output) {
+    if (isAstcLdrSrgb(format)) {
+        if (output == AstcOutput::Bc3) return VK_FORMAT_BC3_SRGB_BLOCK;
+        if (output == AstcOutput::Bc7) return VK_FORMAT_BC7_SRGB_BLOCK;
+        return VK_FORMAT_R8G8B8A8_SRGB;
+    }
+    if (isAstcLdrUnorm(format)) {
+        return output == AstcOutput::Bc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+    }
     return format;
+}
+
+std::vector<VkFormat> astcBc3OutputFormats(AstcBc3Mode mode) {
+    switch (mode) {
+        case AstcBc3Mode::Off:
+            break;
+        case AstcBc3Mode::ColorOnly:
+            return {VK_FORMAT_BC3_SRGB_BLOCK};
+        case AstcBc3Mode::Bc7:
+            return {VK_FORMAT_BC7_SRGB_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK};
+    }
+    return {};
 }
 
 AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
@@ -133,38 +163,63 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
 }
 
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
-                             const VkImageFormatProperties* hostBc3, bool hasDispatchBase) {
-    if (!isAstcLdr(image.format)) return {false, AstcBc3Reason::NotAstc};
-    if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
+                             const VkImageFormatProperties* hostBc, bool hasDispatchBase) {
+    auto keepRgba8 = [](AstcBc3Reason reason) {
+        return AstcBc3Decision{AstcOutput::Rgba8, reason};
+    };
+    if (!isAstcLdr(image.format)) return keepRgba8(AstcBc3Reason::NotAstc);
+    if (mode == AstcBc3Mode::Off) return keepRgba8(AstcBc3Reason::ModeOff);
     // UNORM can contain independent data channels (normals or masks) that BC3 loses.
-    if (!isAstcLdrSrgb(image.format)) return {false, AstcBc3Reason::UnormFormat};
+    if (!astcBc3PossibleForFormat(mode, image.format)) {
+        return keepRgba8(mode == AstcBc3Mode::Bc7 ? AstcBc3Reason::UnormSmallBlock
+                                                  : AstcBc3Reason::UnormFormat);
+    }
     // The compressed image's decompression storage view is one compatible 2D layer.
-    if (image.imageType != VK_IMAGE_TYPE_2D) return {false, AstcBc3Reason::NotImage2D};
-    if (image.arrayLayers != 1) return {false, AstcBc3Reason::MultiLayer};
-    if (image.flags != 0) return {false, AstcBc3Reason::Flags};
-    if (image.hasCreateChain) return {false, AstcBc3Reason::CreateChain};
+    if (image.imageType != VK_IMAGE_TYPE_2D) return keepRgba8(AstcBc3Reason::NotImage2D);
+    if (image.arrayLayers != 1) return keepRgba8(AstcBc3Reason::MultiLayer);
+    if (image.flags != 0) return keepRgba8(AstcBc3Reason::Flags);
+    if (image.hasCreateChain) return keepRgba8(AstcBc3Reason::CreateChain);
     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!(image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (image.usage & ~kPlainUsage)) {
-        return {false, AstcBc3Reason::Usage};
+        return keepRgba8(AstcBc3Reason::Usage);
     }
-    if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
-    if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
-    if (!hasDispatchBase) return {false, AstcBc3Reason::NoDispatchBase};
-    if (hostBc3 && (image.extent.width > hostBc3->maxExtent.width ||
-                    image.extent.height > hostBc3->maxExtent.height ||
-                    image.extent.depth > hostBc3->maxExtent.depth ||
-                    image.mipLevels > hostBc3->maxMipLevels ||
-                    image.arrayLayers > hostBc3->maxArrayLayers ||
-                    !(hostBc3->sampleCounts & image.samples))) {
-        return {false, AstcBc3Reason::HostImageLimits};
+    if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return keepRgba8(AstcBc3Reason::Tiling);
+    if (image.samples != VK_SAMPLE_COUNT_1_BIT) return keepRgba8(AstcBc3Reason::Samples);
+    if (!hasDispatchBase) return keepRgba8(AstcBc3Reason::NoDispatchBase);
+    if (mode == AstcBc3Mode::Bc7 &&
+        uint64_t{image.extent.width} * image.extent.height > kAstcBc7MaxTexels) {
+        return keepRgba8(AstcBc3Reason::TooLarge);
     }
-    return {true, AstcBc3Reason::Transcoded};
+    if (hostBc &&
+        (image.extent.width > hostBc->maxExtent.width ||
+         image.extent.height > hostBc->maxExtent.height ||
+         image.extent.depth > hostBc->maxExtent.depth || image.mipLevels > hostBc->maxMipLevels ||
+         image.arrayLayers > hostBc->maxArrayLayers || !(hostBc->sampleCounts & image.samples))) {
+        return keepRgba8(AstcBc3Reason::HostImageLimits);
+    }
+    return {astcBc3ModeOutput(mode), isAstcLdrSrgb(image.format) ? AstcBc3Reason::Transcoded
+                                                                 : AstcBc3Reason::TranscodedUnorm};
 }
 
 bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
-    return mode == AstcBc3Mode::ColorOnly && isAstcLdrSrgb(format);
+    switch (mode) {
+        case AstcBc3Mode::Off:
+            return false;
+        case AstcBc3Mode::ColorOnly:
+            return isAstcLdrSrgb(format);
+        case AstcBc3Mode::Bc7: {
+            // Every ASTC block has 128 bits, so its area gives the bits per texel.
+            const VkExtent2D block = astcBlockExtent(format);
+            return isAstcLdrSrgb(format) || block.width * block.height >= 6 * 6;
+        }
+    }
+    return false;
+}
+
+const char* astcBc3FormatName(AstcBc3Mode mode) {
+    return mode == AstcBc3Mode::Bc7 ? "BC7" : "BC3_SRGB";
 }
 
 const char* string_AstcBc3Mode(AstcBc3Mode mode) {
@@ -173,6 +228,9 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
             return "0 (off)";
         case AstcBc3Mode::ColorOnly:
             return "2 (only SRGB colour textures that are safe as BC3, the rest RGBA8)";
+        case AstcBc3Mode::Bc7:
+            return "3 (SRGB colour textures and UNORM ones with blocks of 6x6 / 8x5 and larger as "
+                   "BC7, the rest RGBA8)";
     }
     return "unknown";
 }
@@ -185,8 +243,12 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "ASTC BC3 mode 0";
         case AstcBc3Reason::Transcoded:
             return "SRGB colour texture, 2D, one layer, plain sampled";
+        case AstcBc3Reason::TranscodedUnorm:
+            return "UNORM with large blocks, 2D, one layer, plain sampled";
         case AstcBc3Reason::UnormFormat:
             return "UNORM, may hold data";
+        case AstcBc3Reason::UnormSmallBlock:
+            return "UNORM with small blocks, may hold precise data";
         case AstcBc3Reason::NotImage2D:
             return "1D or 3D image";
         case AstcBc3Reason::MultiLayer:
@@ -203,8 +265,10 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "multisampled";
         case AstcBc3Reason::NoDispatchBase:
             return "the device has no vkCmdDispatchBase";
+        case AstcBc3Reason::TooLarge:
+            return "more than 4096x4096 texels, would take too long as BC7";
         case AstcBc3Reason::HostImageLimits:
-            return "outside the host BC3 image limits";
+            return "outside the host BC image limits";
     }
     return "unknown";
 }
@@ -216,6 +280,10 @@ bool parseAstcBc3Mode(const std::string& value, AstcBc3Mode* mode) {
     }
     if (value == "2") {
         *mode = AstcBc3Mode::ColorOnly;
+        return true;
+    }
+    if (value == "3") {
+        *mode = AstcBc3Mode::Bc7;
         return true;
     }
     *mode = AstcBc3Mode::Off;
@@ -242,7 +310,7 @@ AstcBc3Setting astcBc3SettingFromEnv(const std::string& value) {
 std::string astcBc3ConfigBlocker(AstcBc3Mode mode, bool gpuAstcEmulation, bool vulkanSnapshots) {
     if (mode == AstcBc3Mode::Off) return "";
     if (!gpuAstcEmulation) return "ASTC is not emulated on the GPU";
-    if (vulkanSnapshots) return "VulkanSnapshots is on (snapshots cannot hold BC3 images)";
+    if (vulkanSnapshots) return "VulkanSnapshots is on (snapshots cannot hold BC images)";
     return "";
 }
 
@@ -272,6 +340,8 @@ const char* modeNumber(AstcBc3Mode mode) {
             return "0";
         case AstcBc3Mode::ColorOnly:
             return "2";
+        case AstcBc3Mode::Bc7:
+            return "3";
     }
     return "?";
 }
@@ -291,7 +361,7 @@ std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
             break;
         case AstcBc3ModeSource::EnvUnknown:
             line += ", ANDROID_EMU_VK_ASTC_BC3=" + setting.value +
-                    " is not 0 or 2 and is taken as 0";
+                    " is not 0, 2 or 3 and is taken as 0";
             break;
     }
     if (!blocker.empty()) {
@@ -338,19 +408,24 @@ std::string astcBc3MissingHostSupport(AstcBc3Mode mode, const AstcBc3HostCaps& c
         add("compute subgroups of at least 16 lanes (minSubgroupSize " +
             std::to_string(caps.minSubgroupSize) + ")");
     }
+    if (mode == AstcBc3Mode::Bc7 && caps.maxSubgroupSize > 64) {
+        add("compute subgroups of at most 64 lanes (maxSubgroupSize " +
+            std::to_string(caps.maxSubgroupSize) + ")");
+    }
     if (!caps.textureCompressionBC) add("textureCompressionBC");
-    // BLIT_SRC: the guest is told ASTC can be blitted from (with BC3 possible, the reported
-    // features are the intersection of the RGBA8 and the BC3 ones), and a blit reads the output
+    // BLIT_SRC: the guest is told ASTC can be blitted from (with BC possible, the reported
+    // features are the intersection of the RGBA8 and the BC ones), and a blit reads the output
     // image. The spec makes all of these mandatory for BC formats when textureCompressionBC is
     // reported, so this only refuses drivers that break that.
-    constexpr VkFormatFeatureFlags kBc3Features =
+    constexpr VkFormatFeatureFlags kBcFeatures =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
         VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    if ((caps.bc3SrgbFeatures & kBc3Features) != kBc3Features) {
-        add("BC3_SRGB sampled, filtered, blitted from and copied");
+    const std::string name = astcBc3FormatName(mode);
+    if ((caps.bcFeatures & kBcFeatures) != kBcFeatures) {
+        add(name + " sampled, filtered, blitted from and copied");
     }
-    if (!caps.bc3SrgbImage) add("BC3_SRGB storage + block texel view images");
+    if (!caps.bcImage) add(name + " storage + block texel view images");
     if (!(caps.rgba32uiFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         add("R32G32B32A32_UINT storage images");
     }

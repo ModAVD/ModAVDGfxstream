@@ -194,6 +194,8 @@ VkFormat getShaderFormat(VkFormat outputFormat) {
             return outputFormat;
         case VK_FORMAT_BC3_UNORM_BLOCK:
         case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK:
             return VK_FORMAT_R32G32B32A32_UINT;
         default:
             return VK_FORMAT_R8G8B8A8_UINT;
@@ -233,7 +235,7 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
       mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
       mGuestUsage(createInfo.usage),
       mGuestFlags(createInfo.flags),
-      mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.bc3)),
+      mOutputFormat(getOutputFormat(mCompressedFormat, mAstcBc3.output)),
       mCompressedMipmapsFormat(getCompressedMipmapsFormat(mCompressedFormat)),
       mImageType(createInfo.imageType),
       mMipLevels(createInfo.mipLevels),
@@ -245,22 +247,22 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInf
 
 // static
 VkFormat CompressedImageInfo::getOutputFormatWithoutImage(VkFormat compFmt) {
-    return getOutputFormat(compFmt, false);
+    return getOutputFormat(compFmt, AstcOutput::Rgba8);
 }
 
 // static
 VkFormat CompressedImageInfo::getOtherOutputFormatWithoutImage(VkFormat compFmt) {
     const AstcBc3Mode mode = GpuDecompressionPipelineManager::astcBc3Mode();
-    if (mode == AstcBc3Mode::ColorOnly && astcBc3PossibleForFormat(mode, compFmt)) {
-        return astcOutputFormat(compFmt, true);
+    if (astcBc3PossibleForFormat(mode, compFmt)) {
+        return astcOutputFormat(compFmt, astcBc3ModeOutput(mode));
     }
     return VK_FORMAT_UNDEFINED;
 }
 
 // static
-VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, bool astcBc3) {
+VkFormat CompressedImageInfo::getOutputFormat(VkFormat compFmt, AstcOutput astcOutput) {
     if (gfxstream::host::vk::isAstcLdr(compFmt)) {
-        return astcOutputFormat(compFmt, astcBc3);
+        return astcOutputFormat(compFmt, astcOutput);
     }
     switch (compFmt) {
         case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
@@ -358,7 +360,7 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
     result.format = mOutputFormat;
 
     result.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                    // Needed for ASTC->BC3 transcoding so that we can create a BC3 image with
+                    // Needed for ASTC->BC3 / BC7 transcoding so that we can create a BC image with
                     // VK_IMAGE_USAGE_STORAGE_BIT
                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 
@@ -447,7 +449,7 @@ void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
     }
     VkMemoryRequirements outputReqs = {};
     vk->vkGetImageMemoryRequirements(mDevice, mOutputImage, &outputReqs);
-    mAstcBc3Stats = AstcBc3StatsEntry(&stats, mAstcBc3.bc3, mCompressedFormat,
+    mAstcBc3Stats = AstcBc3StatsEntry(&stats, mAstcBc3.transcoded(), mCompressedFormat,
                                       mAstcBc3.reason, outputReqs.size);
     stats.maybeLog(mode);
 }
@@ -929,8 +931,8 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                                     mDecompPipeline->pipelineLayout(), 0, 1, &descriptorSet, 0,
                                     nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
-        if (isAstc() && mAstcDecoder == AstcDecoder::NewBc3) {
-            // This shader needs the size of the mip level. Push constants would be simpler, but they
+        if (isAstc() && writesBcBlocks(mAstcDecoder)) {
+            // These shaders need the size of the mip level. Push constants would be simpler, but they
             // are the guest's, which may have set them already and dispatch after this barrier.
             vk->vkCmdDispatchBase(commandBuffer, 0, 0,
                                   astcBc3BaseGroupZ(extent.width, extent.height, mBlock),

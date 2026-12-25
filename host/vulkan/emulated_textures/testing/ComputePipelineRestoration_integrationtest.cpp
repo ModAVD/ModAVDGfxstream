@@ -215,7 +215,7 @@ class ComputePipelineRestorationAstcModeTest
     void createImage() override {
         ComputePipelineRestorationTest::createImage(GetParam().format);
         const auto mode = GpuDecompressionPipelineManager::astcBc3Mode();
-        ASSERT_EQ(decideAstcBc3(mode, imageDesc).bc3, mode != AstcBc3Mode::Off);
+        ASSERT_EQ(decideAstcBc3(mode, imageDesc).transcoded(), mode != AstcBc3Mode::Off);
 
         // The guest samples the image through a view of the ASTC format. If a validation layer is
         // installed, it checks that the host's view is valid.
@@ -237,7 +237,8 @@ class ComputePipelineRestorationAstcModeTest
 INSTANTIATE_TEST_SUITE_P(
     Modes, ComputePipelineRestorationAstcModeTest,
     ::testing::Values(AstcModeParam{"Rgba8", "0", VK_FORMAT_ASTC_4x4_UNORM_BLOCK},
-                      AstcModeParam{"Bc3", "2", VK_FORMAT_ASTC_6x6_SRGB_BLOCK}),
+                      AstcModeParam{"Bc3", "2", VK_FORMAT_ASTC_6x6_SRGB_BLOCK},
+                      AstcModeParam{"Bc7", "3", VK_FORMAT_ASTC_8x8_UNORM_BLOCK}),
     [](const auto& info) { return std::string(info.param.name); });
 
 TEST_F(ComputePipelineRestorationTest, ShouldNotRestoreDestroyedPipeline) {

@@ -14,7 +14,7 @@
 #pragma once
 
 // MAS local (ModAVD/ModAVD#254): what the emulated ASTC images are stored as, so that one run
-// tells how much transcoding only the colour textures to BC3 saves. Header only, one instance per
+// tells how much transcoding them to BC3 or BC7 saves. Header only, one instance per
 // process (the libraries are all linked into the one backend DLL).
 //
 // At most one line a minute, only after something changed, written from vkQueueSubmit:
@@ -22,7 +22,8 @@
 //       rgba8Unorm=310/1300234240 rgba8Why=unorm:310/1300234240,layers:7/58720256 wall=...
 // <images>/<bytes> of live emulated ASTC images by what they are stored as (BC3 or RGBA8) and
 // whether their format is SRGB; bytes are the output image's memory requirements (the original
-// ASTC blocks, kept next to it either way, are not in it). rgba8Why: the RGBA8 ones by the
+// ASTC blocks, kept next to it either way, are not in it). In mode 3 the first two are called
+// bc7Srgb and bc7Unorm: a process never has both BC3 and BC7. rgba8Why: the RGBA8 ones by the
 // reason they were not transcoded (AstcBc3Reason; "-" when there are none).
 //
 // The first image of each (format, image type, reason) also gets a line of its own, written by
@@ -77,32 +78,32 @@ class AstcBc3Stats {
         return stats;
     }
 
-    void imageCreated(bool bc3, VkFormat format, AstcBc3Reason reason, uint64_t bytes) {
+    void imageCreated(bool transcoded, VkFormat format, AstcBc3Reason reason, uint64_t bytes) {
         std::lock_guard<std::mutex> lock(mMutex);
-        auto& c = cell(bc3, isAstcLdrSrgb(format));
+        auto& c = cell(transcoded, isAstcLdrSrgb(format));
         ++c.images;
         c.bytes += bytes;
-        auto& byFormat = mByFormat[format][bc3 ? 1 : 0];
+        auto& byFormat = mByFormat[format][transcoded ? 1 : 0];
         ++byFormat.images;
         byFormat.bytes += bytes;
-        if (!bc3) {
+        if (!transcoded) {
             auto& r = mRgba8ByReason[reasonIndex(reason)];
             ++r.images;
             r.bytes += bytes;
         }
         mDirty.store(true, std::memory_order_relaxed);
     }
-    void imageDestroyed(bool bc3, VkFormat format, AstcBc3Reason reason, uint64_t bytes) {
+    void imageDestroyed(bool transcoded, VkFormat format, AstcBc3Reason reason, uint64_t bytes) {
         std::lock_guard<std::mutex> lock(mMutex);
-        auto& c = cell(bc3, isAstcLdrSrgb(format));
+        auto& c = cell(transcoded, isAstcLdrSrgb(format));
         --c.images;
         c.bytes -= bytes;
         auto it = mByFormat.find(format);
-        auto& byFormat = it->second[bc3 ? 1 : 0];
+        auto& byFormat = it->second[transcoded ? 1 : 0];
         --byFormat.images;
         byFormat.bytes -= bytes;
         if (!it->second[0].images && !it->second[1].images) mByFormat.erase(it);
-        if (!bc3) {
+        if (!transcoded) {
             auto& r = mRgba8ByReason[reasonIndex(reason)];
             --r.images;
             r.bytes -= bytes;
@@ -148,8 +149,12 @@ class AstcBc3Stats {
                 return "off";
             case AstcBc3Reason::Transcoded:
                 return "bc3";
+            case AstcBc3Reason::TranscodedUnorm:
+                return "bc7Unorm";
             case AstcBc3Reason::UnormFormat:
                 return "unorm";
+            case AstcBc3Reason::UnormSmallBlock:
+                return "unormSmallBlock";
             case AstcBc3Reason::NotImage2D:
                 return "not2d";
             case AstcBc3Reason::MultiLayer:
@@ -166,6 +171,8 @@ class AstcBc3Stats {
                 return "samples";
             case AstcBc3Reason::NoDispatchBase:
                 return "noDispatchBase";
+            case AstcBc3Reason::TooLarge:
+                return "tooLarge";
             case AstcBc3Reason::HostImageLimits:
                 return "hostImageLimits";
         }
@@ -201,7 +208,7 @@ class AstcBc3Stats {
         const size_t i = static_cast<size_t>(reason);
         return i < kReasons ? i : 0;
     }
-    Cell& cell(bool bc3, bool srgb) { return mCells[(bc3 ? 2 : 0) + (srgb ? 1 : 0)]; }
+    Cell& cell(bool transcoded, bool srgb) { return mCells[(transcoded ? 2 : 0) + (srgb ? 1 : 0)]; }
 
     std::string summaryLineLocked(AstcBc3Mode mode, const char* wall) {
         std::string why;
@@ -218,12 +225,14 @@ class AstcBc3Stats {
         const Cell& bu = cell(true, false);
         const Cell& rs = cell(false, true);
         const Cell& ru = cell(false, false);
+        const bool bc7 = mode == AstcBc3Mode::Bc7;
+        const char* key = bc7 ? "bc7" : "bc3";
         char line[1024];
         snprintf(line, sizeof(line),
-                 "MAS: astc-bc3 mode=%d bc3Srgb=%lld/%lld bc3Unorm=%lld/%lld "
+                 "MAS: astc-bc3 mode=%d %sSrgb=%lld/%lld %sUnorm=%lld/%lld "
                  "rgba8Srgb=%lld/%lld rgba8Unorm=%lld/%lld rgba8Why=%s wall=%s",
-                 static_cast<int>(mode), static_cast<long long>(bs.images),
-                 static_cast<long long>(bs.bytes), static_cast<long long>(bu.images),
+                 static_cast<int>(mode), key, static_cast<long long>(bs.images),
+                 static_cast<long long>(bs.bytes), key, static_cast<long long>(bu.images),
                  static_cast<long long>(bu.bytes), static_cast<long long>(rs.images),
                  static_cast<long long>(rs.bytes), static_cast<long long>(ru.images),
                  static_cast<long long>(ru.bytes), why.empty() ? "-" : why.c_str(), wall);
@@ -233,7 +242,7 @@ class AstcBc3Stats {
             full += " ";
             full += string_VkFormat(format);
             full += "=" + std::to_string(bins[1].images) + "/" + std::to_string(bins[1].bytes) +
-                    "(BC3)," + std::to_string(bins[0].images) + "/" +
+                    (bc7 ? "(BC7)," : "(BC3),") + std::to_string(bins[0].images) + "/" +
                     std::to_string(bins[0].bytes) + "(RGBA8)";
         }
         return full;
@@ -254,10 +263,10 @@ class AstcBc3Stats {
 class AstcBc3StatsEntry {
    public:
     AstcBc3StatsEntry() = default;
-    AstcBc3StatsEntry(AstcBc3Stats* stats, bool bc3, VkFormat format, AstcBc3Reason reason,
+    AstcBc3StatsEntry(AstcBc3Stats* stats, bool transcoded, VkFormat format, AstcBc3Reason reason,
                       uint64_t bytes)
-        : mStats(stats), mBc3(bc3), mFormat(format), mReason(reason), mBytes(bytes) {
-        mStats->imageCreated(mBc3, mFormat, mReason, mBytes);
+        : mStats(stats), mTranscoded(transcoded), mFormat(format), mReason(reason), mBytes(bytes) {
+        mStats->imageCreated(mTranscoded, mFormat, mReason, mBytes);
     }
     AstcBc3StatsEntry(const AstcBc3StatsEntry&) = delete;
     AstcBc3StatsEntry& operator=(const AstcBc3StatsEntry&) = delete;
@@ -266,7 +275,7 @@ class AstcBc3StatsEntry {
         if (this != &other) {
             release();
             mStats = other.mStats;
-            mBc3 = other.mBc3;
+            mTranscoded = other.mTranscoded;
             mFormat = other.mFormat;
             mReason = other.mReason;
             mBytes = other.mBytes;
@@ -278,13 +287,13 @@ class AstcBc3StatsEntry {
 
     bool counted() const { return mStats != nullptr; }
     void release() {
-        if (mStats) mStats->imageDestroyed(mBc3, mFormat, mReason, mBytes);
+        if (mStats) mStats->imageDestroyed(mTranscoded, mFormat, mReason, mBytes);
         mStats = nullptr;
     }
 
    private:
     AstcBc3Stats* mStats = nullptr;
-    bool mBc3 = false;
+    bool mTranscoded = false;
     VkFormat mFormat = VK_FORMAT_UNDEFINED;
     AstcBc3Reason mReason = AstcBc3Reason::NotAstc;
     uint64_t mBytes = 0;

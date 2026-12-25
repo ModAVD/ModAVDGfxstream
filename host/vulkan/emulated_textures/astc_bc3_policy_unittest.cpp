@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 decision.
+// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 / BC7 decision and encoder.
 
 #include <gtest/gtest.h>
 
@@ -93,14 +93,17 @@ TEST(AstcBc3Policy, FormatsAndDefaultAreConservative) {
         EXPECT_FALSE(isAstcLdrUnorm(f.srgb));
         EXPECT_EQ(astcBlockExtent(f.srgb).width, f.w);
         EXPECT_EQ(astcBlockExtent(f.srgb).height, f.h);
-        EXPECT_EQ(astcOutputFormat(f.unorm, true), VK_FORMAT_R8G8B8A8_UNORM);
-        EXPECT_EQ(astcOutputFormat(f.srgb, false), VK_FORMAT_R8G8B8A8_SRGB);
-        EXPECT_EQ(astcOutputFormat(f.srgb, true), VK_FORMAT_BC3_SRGB_BLOCK);
+        EXPECT_EQ(astcOutputFormat(f.unorm, AstcOutput::Rgba8), VK_FORMAT_R8G8B8A8_UNORM);
+        EXPECT_EQ(astcOutputFormat(f.unorm, AstcOutput::Bc3), VK_FORMAT_R8G8B8A8_UNORM);
+        EXPECT_EQ(astcOutputFormat(f.unorm, AstcOutput::Bc7), VK_FORMAT_BC7_UNORM_BLOCK);
+        EXPECT_EQ(astcOutputFormat(f.srgb, AstcOutput::Rgba8), VK_FORMAT_R8G8B8A8_SRGB);
+        EXPECT_EQ(astcOutputFormat(f.srgb, AstcOutput::Bc3), VK_FORMAT_BC3_SRGB_BLOCK);
+        EXPECT_EQ(astcOutputFormat(f.srgb, AstcOutput::Bc7), VK_FORMAT_BC7_SRGB_BLOCK);
         const auto color = colourTexture(f.srgb);
-        EXPECT_FALSE(decideAstcBc3(kAstcBc3DefaultMode, color).bc3);
-        EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, color).bc3);
+        EXPECT_FALSE(decideAstcBc3(kAstcBc3DefaultMode, color).transcoded());
+        EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, color).output, AstcOutput::Bc3);
         const auto data = decideAstcBc3(AstcBc3Mode::ColorOnly, colourTexture(f.unorm));
-        EXPECT_FALSE(data.bc3);
+        EXPECT_FALSE(data.transcoded());
         EXPECT_EQ(data.reason, AstcBc3Reason::UnormFormat);
         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.srgb));
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f.unorm));
@@ -109,33 +112,71 @@ TEST(AstcBc3Policy, FormatsAndDefaultAreConservative) {
     for (auto f : etc2EacFormats()) {
         EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, colourTexture(f)).reason,
                   AstcBc3Reason::NotAstc);
-        EXPECT_EQ(astcOutputFormat(f, false), f);
+        EXPECT_EQ(decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(f)).reason, AstcBc3Reason::NotAstc);
+        for (auto output : {AstcOutput::Rgba8, AstcOutput::Bc3, AstcOutput::Bc7})
+            EXPECT_EQ(astcOutputFormat(f, output), f);
         EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::ColorOnly, f));
+        EXPECT_FALSE(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f));
     }
 }
 
-TEST(AstcBc3Policy, OnlyZeroAndTwoAreValidExplicitModes) {
+TEST(AstcBc3Policy, Bc7ModeAlsoTakesUnormWithLargeBlocks) {
+    for (const auto& f : allAstcFormats()) {
+        const auto color = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(f.srgb));
+        EXPECT_EQ(color.output, AstcOutput::Bc7);
+        EXPECT_EQ(color.reason, AstcBc3Reason::Transcoded);
+        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f.srgb));
+
+        // 128 bits per block: 3.56 bits per texel for 6x6, 4.27 for 6x5.
+        const bool isLarge = 128.0 / (f.w * f.h) < 3.6;
+        const bool isSmallFormat = f.unorm == VK_FORMAT_ASTC_4x4_UNORM_BLOCK ||
+                                   f.unorm == VK_FORMAT_ASTC_5x4_UNORM_BLOCK ||
+                                   f.unorm == VK_FORMAT_ASTC_5x5_UNORM_BLOCK ||
+                                   f.unorm == VK_FORMAT_ASTC_6x5_UNORM_BLOCK;
+        EXPECT_EQ(isLarge, !isSmallFormat) << f.w << "x" << f.h;
+        const auto data = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(f.unorm));
+        EXPECT_EQ(data.output, isLarge ? AstcOutput::Bc7 : AstcOutput::Rgba8);
+        EXPECT_EQ(data.reason,
+                  isLarge ? AstcBc3Reason::TranscodedUnorm : AstcBc3Reason::UnormSmallBlock);
+        EXPECT_EQ(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f.unorm), isLarge);
+    }
+}
+
+TEST(AstcBc3Policy, OnlyZeroTwoAndThreeAreValidExplicitModes) {
     const auto off = astcBc3SettingFromEnv("");
     EXPECT_EQ(off.mode, AstcBc3Mode::Off);
     EXPECT_EQ(off.source, AstcBc3ModeSource::Default);
     EXPECT_EQ(astcBc3SettingFromEnv("0").source, AstcBc3ModeSource::Env);
     EXPECT_EQ(astcBc3SettingFromEnv("0").mode, AstcBc3Mode::Off);
     EXPECT_EQ(astcBc3SettingFromEnv("2").mode, AstcBc3Mode::ColorOnly);
-    for (const char* bad : {"1", "3", "true", "02", " 2", "2 "}) {
+    EXPECT_EQ(astcBc3SettingFromEnv("3").mode, AstcBc3Mode::Bc7);
+    EXPECT_NE(astcBc3ModeLine(astcBc3SettingFromEnv("3"), AstcBc3Mode::Off, "test")
+                  .find("mode 3 not used: test"),
+              std::string::npos);
+    for (const char* bad : {"1", "4", "true", "02", " 2", "2 ", "33"}) {
         const auto parsed = astcBc3SettingFromEnv(bad);
         EXPECT_EQ(parsed.mode, AstcBc3Mode::Off) << bad;
         EXPECT_EQ(parsed.source, AstcBc3ModeSource::EnvUnknown) << bad;
-        EXPECT_NE(astcBc3ModeLine(parsed, AstcBc3Mode::Off, "").find("not 0 or 2"),
+        EXPECT_NE(astcBc3ModeLine(parsed, AstcBc3Mode::Off, "").find("not 0, 2 or 3"),
                   std::string::npos);
     }
 }
 
-TEST(AstcBc3Policy, ColorOnlyRequiresOrdinary2DSingleLayerSampledImages) {
-    const auto good = colourTexture(VK_FORMAT_ASTC_5x5_SRGB_BLOCK, 63, 23);
-    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, good).bc3);
-    auto noBc3 = [](const auto& image, AstcBc3Reason reason) {
-        const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image);
-        EXPECT_FALSE(d.bc3);
+// Modes 2 and 3 with a format that they transcode.
+class AstcBc3ImageRules : public testing::TestWithParam<std::pair<AstcBc3Mode, VkFormat>> {};
+INSTANTIATE_TEST_SUITE_P(
+    Modes, AstcBc3ImageRules,
+    testing::Values(std::pair{AstcBc3Mode::ColorOnly, VK_FORMAT_ASTC_5x5_SRGB_BLOCK},
+                    std::pair{AstcBc3Mode::Bc7, VK_FORMAT_ASTC_5x5_SRGB_BLOCK},
+                    std::pair{AstcBc3Mode::Bc7, VK_FORMAT_ASTC_8x8_UNORM_BLOCK}));
+
+TEST_P(AstcBc3ImageRules, RequireOrdinary2DSingleLayerSampledImages) {
+    const auto [mode, format] = GetParam();
+    const auto good = colourTexture(format, 63, 23);
+    EXPECT_TRUE(decideAstcBc3(mode, good).transcoded());
+    auto noBc3 = [mode = mode](const auto& image, AstcBc3Reason reason) {
+        const auto d = decideAstcBc3(mode, image);
+        EXPECT_FALSE(d.transcoded());
         EXPECT_EQ(d.reason, reason);
     };
     for (auto type : {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_3D}) {
@@ -174,10 +215,34 @@ TEST(AstcBc3Policy, ColorOnlyRequiresOrdinary2DSingleLayerSampledImages) {
     noBc3(image, AstcBc3Reason::Samples);
 }
 
+// The area counts, because that is what one dispatch works through.
+TEST(AstcBc3Policy, Bc7ModeKeepsVeryLargeImagesAsRgba8) {
+    const struct {
+        uint32_t w, h;
+        bool allowed;
+    } sizes[] = {
+        {4096, 4096, true},    {8192, 2048, true},  {1024, 16384, true}, {4097, 4096, false},
+        {4096, 4097, false},   {8192, 4096, false}, {8192, 8192, false},
+        {65536, 65536, false},  // 2^32 texels
+    };
+    for (VkFormat format : {VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_FORMAT_ASTC_8x8_UNORM_BLOCK}) {
+        for (const auto& s : sizes) {
+            const auto d = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(format, s.w, s.h));
+            EXPECT_EQ(d.output, s.allowed ? AstcOutput::Bc7 : AstcOutput::Rgba8)
+                << s.w << "x" << s.h;
+            EXPECT_EQ(d.reason == AstcBc3Reason::TooLarge, !s.allowed) << s.w << "x" << s.h;
+        }
+    }
+    // Mode 2 has no such limit.
+    const auto color = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 8192, 8192);
+    EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, color).output, AstcOutput::Bc3);
+}
+
 TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
     for (const auto& f : allAstcFormats()) {
         for (auto size : {1u, 2u, 3u, 4u, 5u, 7u, 11u, 63u, 65u, 257u}) {
-            EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, colourTexture(f.srgb, size, size)).bc3);
+            EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, colourTexture(f.srgb, size, size))
+                            .transcoded());
             for (auto m = size; m; m >>= 1) {
                 for (uint32_t x = 0; x < ((m + 7) & ~7u); ++x) {
                     const auto texel = astcBc3SourceTexel(x, m);
@@ -191,7 +256,7 @@ TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
 }
 
 // The shader gets the exact size of a mip level from the number of ASTC blocks and the base Z work
-// group. See getMipSize() in astc_to_bc3.comp.
+// group. See getMipSize() in astc_to_bc3.comp and astc_to_bc7.comp.
 TEST(AstcBc3Policy, BaseWorkGroupCompletesTheMipSize) {
     for (const auto& f : allAstcFormats()) {
         for (uint32_t width = 1; width <= 300; ++width) {
@@ -208,10 +273,12 @@ TEST(AstcBc3Policy, BaseWorkGroupCompletesTheMipSize) {
 // A guest's VkDevice can be older than the one that the host check looked at.
 TEST(AstcBc3Policy, DevicesWithoutDispatchBaseStayOnRgba8) {
     const auto image = colourTexture(VK_FORMAT_ASTC_5x5_SRGB_BLOCK);
-    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, image, nullptr, true).bc3);
-    const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image, nullptr, false);
-    EXPECT_FALSE(d.bc3);
-    EXPECT_EQ(d.reason, AstcBc3Reason::NoDispatchBase);
+    for (auto mode : {AstcBc3Mode::ColorOnly, AstcBc3Mode::Bc7}) {
+        EXPECT_TRUE(decideAstcBc3(mode, image, nullptr, true).transcoded());
+        const auto d = decideAstcBc3(mode, image, nullptr, false);
+        EXPECT_FALSE(d.transcoded());
+        EXPECT_EQ(d.reason, AstcBc3Reason::NoDispatchBase);
+    }
     EXPECT_EQ(decideAstcBc3(AstcBc3Mode::Off, image, nullptr, false).reason, AstcBc3Reason::ModeOff);
 }
 
@@ -254,6 +321,7 @@ TEST(AstcBc3Stats, DiagnosticsTrackLiveImagesAndLimitSummaries) {
                   std::string::npos);
         EXPECT_NE(line.find("VK_FORMAT_ASTC_5x5_UNORM_BLOCK=0/0(BC3),1/256(RGBA8)"),
                   std::string::npos);
+        EXPECT_EQ(line.find("bc7"), std::string::npos);
     }
     fakeStatsTime += std::chrono::minutes(1);
     const auto after = s.takeLine(AstcBc3Mode::ColorOnly);
@@ -262,6 +330,24 @@ TEST(AstcBc3Stats, DiagnosticsTrackLiveImagesAndLimitSummaries) {
     EXPECT_TRUE(s.takeLine(AstcBc3Mode::ColorOnly).empty());
 }
 
+TEST(AstcBc3Stats, Bc7ModeCountsUnderItsOwnName) {
+    AstcBc3Stats s;
+    AstcBc3StatsEntry color(&s, true, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, AstcBc3Reason::Transcoded, 16);
+    AstcBc3StatsEntry data(&s, true, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, AstcBc3Reason::TranscodedUnorm,
+                           64);
+    AstcBc3StatsEntry kept(&s, false, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                           AstcBc3Reason::UnormSmallBlock, 256);
+    AstcBc3StatsEntry large(&s, false, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, AstcBc3Reason::TooLarge, 512);
+    const auto line = s.summaryLine(AstcBc3Mode::Bc7, "fixed");
+    for (const char* part : {"astc-bc3 mode=3 ", " bc7Srgb=1/16 ", " bc7Unorm=1/64 ",
+                             " rgba8Srgb=1/512 ", " rgba8Unorm=1/256 ",
+                             "rgba8Why=unormSmallBlock:1/256,tooLarge:1/512 ",
+                             "VK_FORMAT_ASTC_8x8_UNORM_BLOCK=1/64(BC7),0/0(RGBA8)"}) {
+        EXPECT_NE(line.find(part), std::string::npos) << part << " in " << line;
+    }
+    EXPECT_EQ(line.find("bc3Srgb"), std::string::npos);
+    EXPECT_EQ(line.find("(BC3)"), std::string::npos);
+}
 
 AstcBc3HostCaps goodHost() {
     AstcBc3HostCaps c;
@@ -269,23 +355,30 @@ AstcBc3HostCaps goodHost() {
     c.subgroupPropertiesKnown = true;
     c.subgroupSize = 32;
     c.minSubgroupSize = 32;
+    c.maxSubgroupSize = 64;
     c.subgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
     c.subgroupOperations =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
         VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
     c.textureCompressionBC = true;
-    c.bc3SrgbFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                      VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                      VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    c.bcFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                   VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                   VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                   VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     c.rgba32uiFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-    c.bc3SrgbImage = true;
+    c.bcImage = true;
     return c;
 }
 
 TEST(AstcBc3Policy, HostCapsRequireEverySafetyCondition) {
     EXPECT_TRUE(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, goodHost()).empty());
+    EXPECT_TRUE(astcBc3MissingHostSupport(AstcBc3Mode::Bc7, goodHost()).empty());
     EXPECT_TRUE(astcBc3MissingHostSupport(AstcBc3Mode::Off, {}).empty());
+    EXPECT_TRUE(astcBc3OutputFormats(AstcBc3Mode::Off).empty());
+    EXPECT_EQ(astcBc3OutputFormats(AstcBc3Mode::ColorOnly),
+              std::vector<VkFormat>{VK_FORMAT_BC3_SRGB_BLOCK});
+    EXPECT_EQ(astcBc3OutputFormats(AstcBc3Mode::Bc7),
+              (std::vector<VkFormat>{VK_FORMAT_BC7_SRGB_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK}));
     using Change = void (*)(AstcBc3HostCaps&);
     const std::pair<Change, const char*> controls[] = {
         {[](AstcBc3HostCaps& c) { c.deviceApiVersion = VK_API_VERSION_1_0; }, "Vulkan 1.1"},
@@ -297,8 +390,9 @@ TEST(AstcBc3Policy, HostCapsRequireEverySafetyCondition) {
         {[](AstcBc3HostCaps& c) { c.subgroupStages = 0; }, "subgroups in compute"},
         {[](AstcBc3HostCaps& c) { c.subgroupOperations = 0; }, "clustered"},
         {[](AstcBc3HostCaps& c) { c.textureCompressionBC = false; }, "textureCompressionBC"},
-        {[](AstcBc3HostCaps& c) { c.bc3SrgbFeatures &= ~VK_FORMAT_FEATURE_TRANSFER_DST_BIT; }, "BC3_SRGB"},
-        {[](AstcBc3HostCaps& c) { c.bc3SrgbImage = false; }, "block texel view"},
+        {[](AstcBc3HostCaps& c) { c.bcFeatures &= ~VK_FORMAT_FEATURE_TRANSFER_DST_BIT; },
+         "BC3_SRGB"},
+        {[](AstcBc3HostCaps& c) { c.bcImage = false; }, "block texel view"},
         {[](AstcBc3HostCaps& c) { c.rgba32uiFeatures = 0; }, "R32G32B32A32_UINT"},
     };
     for (const auto& [change, missing] : controls) {
@@ -306,6 +400,35 @@ TEST(AstcBc3Policy, HostCapsRequireEverySafetyCondition) {
         change(host);
         EXPECT_NE(astcBc3MissingHostSupport(AstcBc3Mode::ColorOnly, host).find(missing),
                   std::string::npos) << missing;
+        const std::string missingBc7 = astcBc3MissingHostSupport(AstcBc3Mode::Bc7, host);
+        EXPECT_FALSE(missingBc7.empty()) << missing;
+        EXPECT_EQ(missingBc7.find("BC3"), std::string::npos) << missingBc7;
+    }
+}
+
+// What the drivers for PCs report as {subgroupSize, minSubgroupSize, maxSubgroupSize}, and others.
+TEST(AstcBc3Policy, Bc7ModeOnlyRunsWithSubgroupsOf16To64Lanes) {
+    const struct {
+        uint32_t size, min, max;
+        bool allowed;
+    } hosts[] = {
+        {64, 32, 64, true},    // AMD RDNA
+        {64, 64, 64, true},    // AMD GCN
+        {32, 32, 32, true},    // NVIDIA
+        {16, 16, 32, true},    // Intel Xe2
+        {32, 8, 32, false},    // older Intel: may run compute shaders with 8 lanes
+        {8, 8, 8, false},      // CPU drivers
+        {4, 4, 4, false},      // the same
+        {64, 64, 128, false},  // a workgroup of 64 can't fill 128 lanes
+        {128, 128, 128, false}, {32, 0, 0, false},  // unknown
+    };
+    for (const auto& h : hosts) {
+        auto host = goodHost();
+        host.subgroupSize = h.size;
+        host.minSubgroupSize = h.min;
+        host.maxSubgroupSize = h.max;
+        EXPECT_EQ(astcBc3MissingHostSupport(AstcBc3Mode::Bc7, host).empty(), h.allowed)
+            << h.size << " " << h.min << " " << h.max;
     }
 }
 
@@ -337,9 +460,20 @@ TEST(AstcBc3Policy, OptInRequiresGpuNoSnapshotsAndSuccessfulHostProbe) {
     EXPECT_TRUE(refused);
     EXPECT_NE(blocker.find("compute pipeline"), std::string::npos);
     EXPECT_EQ(calls, 2);
+    // Mode 3 falls back to RGBA8 for the same reasons, never to mode 2.
+    EXPECT_EQ(decide("3", true, false), AstcBc3Mode::Off);
+    EXPECT_TRUE(refused);
+    EXPECT_EQ(calls, 3);
+    probeSucceeded = true;
+    EXPECT_EQ(decide("3", false, false), AstcBc3Mode::Off);
+    EXPECT_EQ(decide("3", true, true), AstcBc3Mode::Off);
+    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(decide("3", true, false), AstcBc3Mode::Bc7);
+    EXPECT_EQ(blocker, "");
 }
 
-TEST(AstcBc3Policy, CreateInfoChainNotAssumedOrdinary) {
+TEST_P(AstcBc3ImageRules, CreateInfoChainNotAssumedOrdinary) {
+    const auto [mode, format] = GetParam();
     VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
     };
@@ -347,7 +481,7 @@ TEST(AstcBc3Policy, CreateInfoChainNotAssumedOrdinary) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = &list,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_ASTC_5x5_SRGB_BLOCK,
+        .format = format,
         .extent = {65, 17, 1},
         .mipLevels = 6,
         .arrayLayers = 1,
@@ -355,22 +489,22 @@ TEST(AstcBc3Policy, CreateInfoChainNotAssumedOrdinary) {
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
     };
-    EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, astcBc3ImageDesc(create)).reason,
-              AstcBc3Reason::CreateChain);
+    EXPECT_EQ(decideAstcBc3(mode, astcBc3ImageDesc(create)).reason, AstcBc3Reason::CreateChain);
     create.pNext = nullptr;
-    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, astcBc3ImageDesc(create)).bc3);
+    EXPECT_TRUE(decideAstcBc3(mode, astcBc3ImageDesc(create)).transcoded());
 }
 
-TEST(AstcBc3Policy, OutsideHostImageLimitsStaysOnRgba8) {
+TEST_P(AstcBc3ImageRules, OutsideHostImageLimitsStaysOnRgba8) {
+    const auto [mode, format] = GetParam();
     VkImageFormatProperties limits = {};
     limits.maxExtent = {128, 64, 1};
     limits.maxMipLevels = 7;
     limits.maxArrayLayers = 1;
     limits.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    auto image = colourTexture(VK_FORMAT_ASTC_5x5_SRGB_BLOCK, 128, 64);
+    auto image = colourTexture(format, 128, 64);
     image.mipLevels = 7;
-    auto decide = [&] { return decideAstcBc3(AstcBc3Mode::ColorOnly, image, &limits); };
-    EXPECT_TRUE(decide().bc3);
+    auto decide = [&, mode = mode] { return decideAstcBc3(mode, image, &limits); };
+    EXPECT_TRUE(decide().transcoded());
     image.extent.width = 129;
     EXPECT_EQ(decide().reason, AstcBc3Reason::HostImageLimits);
     image.extent.width = 128;
