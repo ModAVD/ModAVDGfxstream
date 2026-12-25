@@ -3145,10 +3145,26 @@ bool VkEmulation::importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice
     return true;
 }
 
-bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
-                                          bool* externalMemoryCompatible) {
-    std::lock_guard<std::mutex> lock(mMutex);
+void VkEmulation::PendingAnbRelease::finish() {
+    if (!mInfo) return;
+    {
+        gfxstream::base::ScopedLockAssertion lockAssertion(mOwner->mMutex);
+        mOwner->releaseColorBufferForGuestUseLocked(mInfo);
+    }
+    mInfo = nullptr;
+    mOwner = nullptr;
+    mLock.unlock();
+}
 
+bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
+                                          bool* externalMemoryCompatible,
+                                          const VkImageCreateInfo* anbImage,
+                                          PendingAnbRelease* pending) {
+    if (pending && pending->get()) return false;
+    std::unique_lock<std::mutex> lock(mMutex);
+    gfxstream::base::ScopedLockAssertion lockAssertion(mMutex);
+    const auto* initial = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+    const bool fresh = initial && initial->backingPending;
     auto info = findBackedColorBufferLocked(colorBufferHandle);
     if (!info) {
         return false;
@@ -3156,6 +3172,33 @@ bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glEx
 
     *glExported = info->glExported;
     *externalMemoryCompatible = info->externalMemoryCompatible;
+
+    // Import a newly allocated Win32 payload before waiting for the ownership
+    // transfer. The wait still completes before binding or exposing the image.
+    const auto& src = info->imageCreateInfoShallow;
+    const auto& mem = info->memory;
+    constexpr VkImageCreateFlags unsupported =
+        VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
+        VK_IMAGE_CREATE_DISJOINT_BIT;
+    if (fresh && pending && anbImage && mGuestVulkanOnly &&
+        info->vulkanMode == VulkanMode::VulkanOnly && !info->glExported &&
+        info->externalMemoryCompatible && info->currentLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+        info->currentQueueFamilyIndex == mQueueFamilyIndex && mem.dedicatedAllocation &&
+        !mem.mappedPtr && mem.handleInfo && mem.handleInfo->handle &&
+        mem.handleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32 &&
+        !(anbImage->flags & unsupported) && anbImage->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+        anbImage->imageType == src.imageType && anbImage->format == src.format &&
+        anbImage->tiling == src.tiling && anbImage->extent.width == src.extent.width &&
+        anbImage->extent.height == src.extent.height && anbImage->extent.depth == src.extent.depth &&
+        anbImage->mipLevels == src.mipLevels && anbImage->arrayLayers == src.arrayLayers &&
+        anbImage->samples == src.samples && anbImage->sharingMode == src.sharingMode &&
+        !((anbImage->usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) & ~src.usage)) {
+        // The caller may borrow info until finish() and must not re-enter mMutex.
+        pending->mLock = std::move(lock);
+        pending->mOwner = this;
+        pending->mInfo = info;
+    }
     return true;
 }
 
@@ -5994,6 +6037,11 @@ void VkEmulation::releaseColorBufferForGuestUse(uint32_t colorBufferHandle) {
         return;
     }
 
+    releaseColorBufferForGuestUseLocked(infoPtr);
+}
+
+void VkEmulation::releaseColorBufferForGuestUseLocked(ColorBufferInfo* infoPtr) {
+    const auto colorBufferHandle = infoPtr->handle;
     const auto kGuestUseDefaultImageLayout = adjustImageLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (infoPtr->image == VK_NULL_HANDLE) {
         infoPtr->currentLayout = kGuestUseDefaultImageLayout;

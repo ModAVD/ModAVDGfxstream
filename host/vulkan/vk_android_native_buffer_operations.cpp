@@ -121,14 +121,16 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
     out->mStride = nativeBufferANDROID->stride;
     out->mColorBufferHandle = *static_cast<const uint32_t*>(nativeBufferANDROID->handle);
 
+    VkEmulation::PendingAnbRelease pending;
     if (!emu->getColorBufferShareInfo(out->mColorBufferHandle, &colorBufferExportedToGl,
-                                      &externalMemoryCompatible)) {
+                                      &externalMemoryCompatible, pAllocator ? nullptr : pCreateInfo,
+                                      &pending)) {
         VK_ANB_ERR("Failed to query if ColorBuffer:%d exported to GL.", out->mColorBufferHandle);
         return nullptr;
     }
 
     if (externalMemoryCompatible) {
-        emu->releaseColorBufferForGuestUse(out->mColorBufferHandle);
+        if (!pending.get()) emu->releaseColorBufferForGuestUse(out->mColorBufferHandle);
         out->mExternallyBacked = true;
     }
 
@@ -155,7 +157,11 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
                 "Failed to prepare ANB image: attempted to import a non-existent ColorBuffer.");
             return nullptr;
         }
-        const auto importedColorBufferInfoOpt = emu->getColorBufferInfo(importedColorBufferHandle);
+        // The pending transfer holds the emulation mutex. Do not lock it again.
+        if (pending.get() && pending.get()->handle != importedColorBufferHandle) return nullptr;
+        const auto importedColorBufferInfoOpt = pending.get()
+            ? std::make_optional(*pending.get())
+            : emu->getColorBufferInfo(importedColorBufferHandle);
         if (!importedColorBufferInfoOpt) {
             VK_ANB_ERR("Failed to prepare ANB image: ColorBuffer:%d info not found.",
                        importedColorBufferHandle);
@@ -230,6 +236,7 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
                 vk->vkCreateImage(out->mDevice, &createImageCi, pAllocator, &out->mImage);
         }
         if (createResult != VK_SUCCESS) {
+            out->mImage = VK_NULL_HANDLE;
             return nullptr;
         }
 
@@ -272,12 +279,16 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
             importedColorBufferMemoryInfo.typeIndex < VK_MAX_MEMORY_TYPES &&
             (out->mImageMemoryRequirements.memoryTypeBits &
              (1u << importedColorBufferMemoryInfo.typeIndex)) != 0;
-        if (memTypeCompatible &&
+        const bool imported = memTypeCompatible &&
             emu->importExternalMemory(out->mDeviceDispatch, out->mDevice,
                                       &importedColorBufferMemoryInfo, dedicatedInfoPtr,
-                                      &out->mImageMemory)) {
+                                      &out->mImageMemory);
+        // Release exactly once, including the independent-memory fallback.
+        pending.finish();
+        if (imported) {
             bindOffset = importedColorBufferMemoryInfo.bindOffset;
         } else {
+            out->mImageMemory = VK_NULL_HANDLE;
             out->mUseVulkanNativeImage = false;
             uint32_t imageMemoryTypeIndex = 0;
             bool imageMemoryTypeIndexFound = false;
@@ -302,6 +313,7 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
             VkResult allocRes =
                 vk->vkAllocateMemory(device, &allocInfo, nullptr, &out->mImageMemory);
             if (allocRes != VK_SUCCESS) {
+                out->mImageMemory = VK_NULL_HANDLE;
                 VK_ANB_ERR(
                     "VK_ANDROID_native_buffer: could not allocate fallback image memory "
                     "(size=%llu, memoryTypeIndex=%u): %s (%d)",
@@ -393,6 +405,7 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
 
         if (VK_SUCCESS !=
             vk->vkCreateBuffer(device, &stagingBufferCreateInfo, nullptr, &out->mStagingBuffer)) {
+            out->mStagingBuffer = VK_NULL_HANDLE;
             VK_ANB_ERR(
                 "VK_ANDROID_native_buffer: could not create "
                 "staging buffer.");
@@ -426,6 +439,7 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
         VkResult res =
             vk->vkAllocateMemory(device, &allocInfo, nullptr, &out->mStagingBufferMemory);
         if (VK_SUCCESS != res) {
+            out->mStagingBufferMemory = VK_NULL_HANDLE;
             VK_ANB_ERR(
                 "VK_ANDROID_native_buffer: could not allocate staging memory. "
                 "res = %d. requested size: %zu",
@@ -443,6 +457,7 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
 
         if (VK_SUCCESS != vk->vkMapMemory(device, out->mStagingBufferMemory, 0, VK_WHOLE_SIZE, 0,
                                           (void**)&out->mMappedStagingPtr)) {
+            out->mMappedStagingPtr = nullptr;
             VK_ANB_ERR("VK_ANDROID_native_buffer: could not map staging buffer.");
             return nullptr;
         }

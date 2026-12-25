@@ -269,8 +269,11 @@ class VkEmulation {
 
     // ColorBuffer operations
 
+    class PendingAnbRelease;
     bool getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
-                                 bool* externalMemoryCompatible);
+                                 bool* externalMemoryCompatible,
+                                 const VkImageCreateInfo* anbImage = nullptr,
+                                 PendingAnbRelease* pending = nullptr);
 
     bool getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                       uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc,
@@ -399,6 +402,25 @@ class VkEmulation {
         bool fromVirtioBlob = false;
 
         VulkanMode vulkanMode = VulkanMode::Default;
+    };
+
+    // Pins a fresh ColorBuffer and its borrowed external handle until the ANB
+    // import finishes. A failed image creation must still release it for guest use.
+    class PendingAnbRelease {
+       public:
+        PendingAnbRelease() = default;
+        PendingAnbRelease(const PendingAnbRelease&) = delete;
+        PendingAnbRelease& operator=(const PendingAnbRelease&) = delete;
+        ~PendingAnbRelease() { finish(); }
+
+        const ColorBufferInfo* get() const { return mInfo; }
+        void finish();
+
+       private:
+        friend class VkEmulation;
+        std::unique_lock<std::mutex> mLock;
+        VkEmulation* mOwner = nullptr;
+        ColorBufferInfo* mInfo = nullptr;
     };
 
     bool allocExternalMemory(
@@ -616,6 +638,7 @@ class VkEmulation {
     bool bindColorBufferBackingLocked(ColorBufferInfo* info) REQUIRES(mMutex);
     ColorBufferInfo* findBackedColorBufferLocked(uint32_t handle) REQUIRES(mMutex);
 
+    void releaseColorBufferForGuestUseLocked(ColorBufferInfo* infoPtr) REQUIRES(mMutex);
     bool teardownVkColorBufferLocked(uint32_t colorBufferHandle) REQUIRES(mMutex);
 
     bool colorBufferNeedsUpdateBetweenGlAndVk(const VkEmulation::ColorBufferInfo& colorBufferInfo);
