@@ -55,6 +55,8 @@
 #include "render_thread_info.h"
 #include "renderer_impl.h"
 #include "virtio_gpu_context.h"
+#include "virtio_gpu_format_utils.h"
+#include "virtio_gpu_resource.h"
 #include "gfxstream/host/address_space_device.h"
 #include "render-utils/address_space_operations.h"
 
@@ -4493,6 +4495,141 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize
 
     mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
     mFb->closeColorBuffer(target);
+}
+
+// A guest color buffer of an odd size, as the VMM and the guest transfer it.
+struct ColorBufferResource {
+    static constexpr uint32_t kWidth = 7;
+    static constexpr uint32_t kHeight = 5;
+    static constexpr size_t kSize = kWidth * kHeight * 4;
+
+    // Without a backing the resource has no linear buffer, so only transfers that bypass it work.
+    ColorBufferResource(uint32_t virglFormat, bool withBacking)
+        : format(*ToGfxstreamFormat(virglFormat)) {
+        stream_renderer_resource_create_args args = {
+            .handle = handle,
+            .target = 2,
+            .format = virglFormat,
+            .bind = VIRGL_BIND_RENDER_TARGET,
+            .width = kWidth,
+            .height = kHeight,
+            .depth = 1,
+            .array_size = 1,
+        };
+        struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
+        resource = VirtioGpuResource::Create(&args, withBacking ? &iov : nullptr, withBacking);
+    }
+    ~ColorBufferResource() {
+        if (resource) resource->Destroy();
+    }
+
+    // Changes the content on the host only, as rendering does.
+    bool draw(FrameBuffer* fb, std::vector<uint8_t> pixels) {
+        return fb->updateColorBuffer(handle, 0, 0, kWidth, kHeight, format, pixels.data());
+    }
+
+    // Reads the whole buffer into `pieces` iovs that together have `size` bytes.
+    int read(std::vector<uint8_t>* out, size_t pieces = 1, size_t size = kSize) {
+        out->assign(size, 0x5a);
+        std::vector<struct iovec> iovs;
+        for (size_t i = 0; i < pieces; ++i) {
+            const size_t begin = size * i / pieces;
+            const size_t end = size * (i + 1) / pieces;
+            iovs.push_back({.iov_base = out->data() + begin, .iov_len = end - begin});
+        }
+        stream_renderer_box box = {.w = kWidth, .h = kHeight, .d = 1};
+        return resource->TransferRead(0, &box, iovs);
+    }
+
+    // Never reused: a closed color buffer keeps its handle for a while.
+    static inline uint32_t lastHandle = 7000;
+    const uint32_t handle = ++lastHandle;
+    const GfxstreamFormat format;
+    std::vector<uint8_t> backing = std::vector<uint8_t>(kSize, 0);
+    std::optional<VirtioGpuResource> resource;
+};
+
+std::vector<uint8_t> scanoutPattern() {
+    std::vector<uint8_t> pattern(ColorBufferResource::kSize);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>(i * 7 + 1);
+    }
+    return pattern;
+}
+
+void testTransferReadBypassesTheLinearBuffer(FrameBuffer* fb) {
+    using Resource = ColorBufferResource;
+    for (uint32_t format : {VIRGL_FORMAT_R8G8B8A8_UNORM, VIRGL_FORMAT_R8G8B8X8_UNORM,
+                            VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_FORMAT_B8G8R8X8_UNORM}) {
+        SCOPED_TRACE(format);
+        const std::vector<uint8_t> pattern = scanoutPattern();
+        std::vector<uint8_t> direct;
+        std::vector<uint8_t> linear;
+        {
+            Resource scanout(format, /*withBacking=*/true);
+            ASSERT_TRUE(scanout.resource.has_value());
+            ASSERT_TRUE(scanout.draw(fb, pattern));
+            ASSERT_EQ(scanout.read(&direct), 0);
+            ASSERT_EQ(scanout.read(&linear, /*pieces=*/3), 0);
+            EXPECT_EQ(direct, linear);
+            for (size_t i = 0; i < pattern.size(); ++i) {
+                if (i % 4 != 3) ASSERT_EQ(direct[i], pattern[i]) << i;
+            }
+
+            // A larger destination gets the same pixels and keeps the bytes behind them.
+            ASSERT_EQ(scanout.read(&linear, /*pieces=*/1, Resource::kSize + 4), 0);
+            EXPECT_EQ(std::vector<uint8_t>(linear.begin(), linear.end() - 4), direct);
+            EXPECT_EQ(linear.back(), 0x5a);
+        }
+        {
+            Resource scanout(format, /*withBacking=*/false);
+            ASSERT_TRUE(scanout.resource.has_value());
+            ASSERT_TRUE(scanout.draw(fb, pattern));
+            ASSERT_EQ(scanout.read(&linear), 0);
+            EXPECT_EQ(linear, direct);
+            EXPECT_EQ(scanout.read(&linear, /*pieces=*/2), -EINVAL);
+        }
+    }
+}
+
+// A transfer from the guest writes the whole color buffer from the linear buffer. What the host
+// drew and the VMM read must survive a write to a part of it.
+void testPartialWriteKeepsWhatWasRead(FrameBuffer* fb) {
+    using Resource = ColorBufferResource;
+    Resource scanout(VIRGL_FORMAT_R8G8B8A8_UNORM, /*withBacking=*/true);
+    ASSERT_TRUE(scanout.resource.has_value());
+    std::vector<uint8_t> expected = scanoutPattern();
+    ASSERT_TRUE(scanout.draw(fb, expected));
+    std::vector<uint8_t> pixels;
+    ASSERT_EQ(scanout.read(&pixels), 0);
+    ASSERT_EQ(pixels, expected);
+
+    constexpr size_t kRowBytes = Resource::kWidth * 4;
+    std::fill_n(scanout.backing.begin() + 2 * kRowBytes, kRowBytes, 0xc3);
+    std::fill_n(expected.begin() + 2 * kRowBytes, kRowBytes, 0xc3);
+    stream_renderer_box row = {.y = 2, .w = Resource::kWidth, .h = 1, .d = 1};
+    ASSERT_EQ(scanout.resource->TransferWrite(0, &row), 0);
+
+    ASSERT_EQ(scanout.read(&pixels), 0);
+    EXPECT_EQ(pixels, expected);
+}
+
+TEST_F(FrameBufferTest, TransferReadBypassesTheLinearBuffer) {
+    testTransferReadBypassesTheLinearBuffer(mFb);
+}
+
+TEST_F(FrameBufferTest, PartialTransferWriteKeepsWhatWasRead) {
+    testPartialWriteKeepsWhatWasRead(mFb);
+}
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, TransferReadBypassesTheLinearBuffer) {
+    ASSERT_TRUE(initFrameBuffer(16, 16));
+    testTransferReadBypassesTheLinearBuffer(mFb);
+}
+
+TEST_F(FrameBufferGuestVulkanOnlyTest, PartialTransferWriteKeepsWhatWasRead) {
+    ASSERT_TRUE(initFrameBuffer(16, 16));
+    testPartialWriteKeepsWhatWasRead(mFb);
 }
 
 class CapturingPoisonedIOStream : public IOStream {

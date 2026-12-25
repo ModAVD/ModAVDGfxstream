@@ -112,6 +112,12 @@ class VirtioGpuResource {
 #endif
 
    private:
+    // Reads the whole color buffer into the only iov, without the copy through mLinear. Returns
+    // false, with nothing done, if this is not such a transfer.
+    bool ReadWholeColorBufferToIov(uint64_t offset, const stream_renderer_box& box,
+                                   const std::vector<struct iovec>& iovs);
+    bool CoversWholeResource(const stream_renderer_box& box) const;
+
     int ReadFromPipeToLinear(uint64_t offset, stream_renderer_box* box);
     int WriteToPipeFromLinear(uint64_t offset, stream_renderer_box* box);
 
@@ -142,6 +148,8 @@ class VirtioGpuResource {
 
     std::optional<VirtioGpuContextId> mCreateContextId;
     std::shared_ptr<AlignedMemory> mOrphanedBlobMemory;
+    // ReadWholeColorBufferToIov() has read content that mLinear does not have.
+    bool mLinearMissedRead = false;
 
     // LINT.IfChange(virtio_gpu_resource)
     VirtioGpuResourceId mId = -1;

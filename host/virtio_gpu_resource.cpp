@@ -555,6 +555,10 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
         return -EINVAL;
     }
 
+    if (iovs && ReadWholeColorBufferToIov(offset, *box, *iovs)) {
+        return 0;
+    }
+
     // First, copy from the underlying backend resource to this resource's linear buffer:
     int ret = 0;
     if (mResourceType == VirtioGpuResourceType::BLOB) {
@@ -587,6 +591,38 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
     return ret;
 }
 
+bool VirtioGpuResource::ReadWholeColorBufferToIov(uint64_t offset, const stream_renderer_box& box,
+                                                  const std::vector<struct iovec>& iovs) {
+    if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER || offset != 0 ||
+        !CoversWholeResource(box) || iovs.size() != 1) {
+        return false;
+    }
+
+    // The formats of a scanout. The backends read these as tightly packed rows of 4 bytes per
+    // pixel, without staging bytes that only mLinear might have room for.
+    const auto format = ToGfxstreamFormat(mCreateArgs->format);
+    if (format != GfxstreamFormat::R8G8B8A8_UNORM && format != GfxstreamFormat::R8G8B8X8_UNORM &&
+        format != GfxstreamFormat::B8G8R8A8_UNORM) {
+        return false;
+    }
+
+    const size_t size = GetTransferSize(mCreateArgs->format, mCreateArgs->width,
+                                        mCreateArgs->height, 0, 0, box.w, box.h);
+    if (size == 0 || iovs[0].iov_len != size) {
+        return false;
+    }
+
+    FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, box.w, box.h, *format,
+                                          iovs[0].iov_base, size);
+    mLinearMissedRead = true;
+    return true;
+}
+
+bool VirtioGpuResource::CoversWholeResource(const stream_renderer_box& box) const {
+    return mCreateArgs && box.x == 0 && box.y == 0 && box.w == mCreateArgs->width &&
+           box.h == mCreateArgs->height;
+}
+
 // Corresponds to Virtio GPU "TransferToHost" commands.
 int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
                                      std::optional<std::vector<struct iovec>> iovs) {
@@ -595,8 +631,18 @@ int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
         return -EINVAL;
     }
 
-    // First, copy from the desired iov to this resource's linear buffer:
     int ret = 0;
+    // The whole color buffer is written below, also for a smaller box. The rest of it must be
+    // what the host has, not what mLinear held before a read that went past it.
+    if (mLinearMissedRead && !CoversWholeResource(*box)) {
+        ret = ReadFromColorBufferToLinear(offset, box);
+        if (ret != 0) {
+            GFXSTREAM_ERROR("Failed to transfer: failed to sync with backend resource.");
+            return ret;
+        }
+    }
+
+    // First, copy from the desired iov to this resource's linear buffer:
     if (iovs) {
         ret = TransferFromIov(offset, box, *iovs);
     } else {
@@ -606,6 +652,7 @@ int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
         GFXSTREAM_ERROR("Failed to transfer: failed to copy from iov.");
         return ret;
     }
+    mLinearMissedRead = false;
 
     // Second, copy from this resource's linear buffer to the underlying backend resource:
     if (mResourceType == VirtioGpuResourceType::BLOB) {
