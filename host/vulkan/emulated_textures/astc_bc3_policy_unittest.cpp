@@ -190,6 +190,31 @@ TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
     }
 }
 
+// The shader gets the exact size of a mip level from the number of ASTC blocks and the base Z work
+// group. See getMipSize() in astc_to_bc3.comp.
+TEST(AstcBc3Policy, BaseWorkGroupCompletesTheMipSize) {
+    for (const auto& f : allAstcFormats()) {
+        for (uint32_t width = 1; width <= 300; ++width) {
+            const uint32_t height = 301 - width;
+            const uint32_t z = astcBc3BaseGroupZ(width, height, {f.w, f.h});
+            EXPECT_LT(z, 65535u);  // the lowest maxComputeWorkGroupCount that Vulkan allows
+            const uint32_t blocksX = (width + f.w - 1) / f.w, blocksY = (height + f.h - 1) / f.h;
+            EXPECT_EQ((blocksX - 1) * f.w + (z & 0xf) + 1, width);
+            EXPECT_EQ((blocksY - 1) * f.h + (z >> 4) + 1, height);
+        }
+    }
+}
+
+// A guest's VkDevice can be older than the one that the host check looked at.
+TEST(AstcBc3Policy, DevicesWithoutDispatchBaseStayOnRgba8) {
+    const auto image = colourTexture(VK_FORMAT_ASTC_5x5_SRGB_BLOCK);
+    EXPECT_TRUE(decideAstcBc3(AstcBc3Mode::ColorOnly, image, nullptr, true).bc3);
+    const auto d = decideAstcBc3(AstcBc3Mode::ColorOnly, image, nullptr, false);
+    EXPECT_FALSE(d.bc3);
+    EXPECT_EQ(d.reason, AstcBc3Reason::NoDispatchBase);
+    EXPECT_EQ(decideAstcBc3(AstcBc3Mode::Off, image, nullptr, false).reason, AstcBc3Reason::ModeOff);
+}
+
 AstcBc3Stats::Clock::time_point fakeStatsTime;
 AstcBc3Stats::Clock::time_point fakeStatsNow() { return fakeStatsTime; }
 

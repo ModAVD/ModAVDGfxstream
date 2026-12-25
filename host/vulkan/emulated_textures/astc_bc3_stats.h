@@ -164,6 +164,8 @@ class AstcBc3Stats {
                 return "tiling";
             case AstcBc3Reason::Samples:
                 return "samples";
+            case AstcBc3Reason::NoDispatchBase:
+                return "noDispatchBase";
             case AstcBc3Reason::HostImageLimits:
                 return "hostImageLimits";
         }

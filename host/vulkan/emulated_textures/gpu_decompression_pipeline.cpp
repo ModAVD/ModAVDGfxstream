@@ -342,6 +342,10 @@ bool GpuDecompressionPipeline::initialize() {
 
     VkComputePipelineCreateInfo computePipelineInfo = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        // CompressedImageInfo::decompress() passes the size of the mip level this way.
+        .flags = isAstc(mCompressedFormat) && mAstcDecoder == AstcDecoder::NewBc3
+                     ? VkPipelineCreateFlags{VK_PIPELINE_CREATE_DISPATCH_BASE_BIT}
+                     : 0,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                   .module = shader,
@@ -379,10 +383,10 @@ void GpuDecompressionPipelineManager::setAstcBc3Mode(AstcBc3Mode mode,
 // static
 AstcBc3Mode GpuDecompressionPipelineManager::astcBc3Mode() { return activeAstcBc3Mode; }
 
-// static
 AstcBc3Decision GpuDecompressionPipelineManager::astcBc3Decision(
-    const VkImageCreateInfo& createInfo) {
-    return decideAstcBc3(activeAstcBc3Mode, astcBc3ImageDesc(createInfo), &activeAstcBc3Limits);
+    const VkImageCreateInfo& createInfo) const {
+    return decideAstcBc3(activeAstcBc3Mode, astcBc3ImageDesc(createInfo), &activeAstcBc3Limits,
+                         mVk->vkCmdDispatchBase != nullptr);
 }
 
 // static
@@ -424,7 +428,7 @@ GpuDecompressionPipeline* GpuDecompressionPipelineManager::get(VkFormat compress
         VkDescriptorSetLayout descriptorSetLayout = getDescriptorSetLayout();
         if (descriptorSetLayout == VK_NULL_HANDLE) return nullptr;
 
-        VkPipelineLayout pipelineLayout = getPipelineLayout(key.astcDecoder == AstcDecoder::NewBc3);
+        VkPipelineLayout pipelineLayout = getPipelineLayout();
         if (pipelineLayout == VK_NULL_HANDLE) return nullptr;
 
         pipeline = GpuDecompressionPipeline::create(mVk, mDevice, compressedFormat, imageType,
@@ -468,27 +472,25 @@ VkDescriptorSetLayout GpuDecompressionPipelineManager::getDescriptorSetLayout() 
     return mDescriptorSetLayout;
 }
 
-VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout(bool useBc3) {
-    auto& layout = useBc3 ? mBc3PipelineLayout : mPipelineLayout;
-    if (layout != VK_NULL_HANDLE) return layout;
+VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout() {
+    if (mPipelineLayout != VK_NULL_HANDLE) {
+        return mPipelineLayout;
+    }
 
-    // The safe BC3 shader alone consumes the mip width and height. Leave the stock layout
-    // unchanged for RGBA8 and for the ETC2 / EAC paths.
-    const VkPushConstantRange mipSizeRange = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipelineLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &mDescriptorSetLayout,
-        .pushConstantRangeCount = useBc3 ? 1u : 0u,
-        .pPushConstantRanges = useBc3 ? &mipSizeRange : nullptr,
+        .pushConstantRangeCount = 0,
+        .pPushConstantRanges = nullptr,
     };
     VkResult result =
-        mVk->vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &layout);
+        mVk->vkCreatePipelineLayout(mDevice, &pipelineLayoutInfo, nullptr, &mPipelineLayout);
     if (result != VK_SUCCESS) {
         GFXSTREAM_WARNING("GPU decompression: error calling vkCreatePipelineLayout: %d", result);
         return VK_NULL_HANDLE;
     }
-    return layout;
+    return mPipelineLayout;
 }
 
 void GpuDecompressionPipelineManager::clear() {
@@ -496,10 +498,6 @@ void GpuDecompressionPipelineManager::clear() {
     if (mVk && mDevice) {
         mVk->vkDestroyDescriptorSetLayout(mDevice, mDescriptorSetLayout, nullptr);
         mVk->vkDestroyPipelineLayout(mDevice, mPipelineLayout, nullptr);
-        if (mBc3PipelineLayout != VK_NULL_HANDLE) {
-            mVk->vkDestroyPipelineLayout(mDevice, mBc3PipelineLayout, nullptr);
-            mBc3PipelineLayout = VK_NULL_HANDLE;
-        }
 
         mDescriptorSetLayout = VK_NULL_HANDLE;
         mPipelineLayout = VK_NULL_HANDLE;
@@ -508,7 +506,7 @@ void GpuDecompressionPipelineManager::clear() {
 
 GpuDecompressionPipelineManager::~GpuDecompressionPipelineManager() {
     if (!mPipelines.empty() || mDescriptorSetLayout != VK_NULL_HANDLE ||
-        mPipelineLayout != VK_NULL_HANDLE || mBc3PipelineLayout != VK_NULL_HANDLE) {
+        mPipelineLayout != VK_NULL_HANDLE) {
         GFXSTREAM_WARNING(
             "Resource leak: GpuDecompressionPipelineManager is being destroyed but clear() wasn't"
             " called first");

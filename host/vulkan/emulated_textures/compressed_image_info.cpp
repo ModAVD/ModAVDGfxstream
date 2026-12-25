@@ -229,7 +229,7 @@ CompressedImageInfo::CompressedImageInfo(VkDevice device) : mDevice(device) {}
 CompressedImageInfo::CompressedImageInfo(VkDevice device, const VkImageCreateInfo& createInfo,
                                          GpuDecompressionPipelineManager* pipelineManager)
     : mCompressedFormat(createInfo.format),
-      mAstcBc3(GpuDecompressionPipelineManager::astcBc3Decision(createInfo)),
+      mAstcBc3(pipelineManager->astcBc3Decision(createInfo)),
       mAstcDecoder(GpuDecompressionPipelineManager::astcDecoderFor(mAstcBc3)),
       mGuestUsage(createInfo.usage),
       mGuestFlags(createInfo.flags),
@@ -930,9 +930,12 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
                                     nullptr);
         VkExtent3D extent = perPixel ? mipmapExtent(i) : compressedMipmapExtent(i);
         if (isAstc() && mAstcDecoder == AstcDecoder::NewBc3) {
-            const uint32_t size[2] = {extent.width, extent.height};
-            vk->vkCmdPushConstants(commandBuffer, mDecompPipeline->pipelineLayout(),
-                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+            // This shader needs the size of the mip level. Push constants would be simpler, but they
+            // are the guest's, which may have set them already and dispatch after this barrier.
+            vk->vkCmdDispatchBase(commandBuffer, 0, 0,
+                                  astcBc3BaseGroupZ(extent.width, extent.height, mBlock),
+                                  ceil_div(extent.width, 8), ceil_div(extent.height, 8), 1);
+            continue;
         }
         uint32_t dispatchZ = (mImageType != VK_IMAGE_TYPE_3D) ? layerCount : extent.depth;
         vk->vkCmdDispatch(commandBuffer, ceil_div(extent.width, 8), ceil_div(extent.height, 8),

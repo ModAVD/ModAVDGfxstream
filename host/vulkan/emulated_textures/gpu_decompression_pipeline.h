@@ -91,7 +91,7 @@ class GpuDecompressionPipelineManager {
     // MAS local (ModAVD/ModAVD#254): set once at startup from ANDROID_EMU_VK_ASTC_BC3.
     static void setAstcBc3Mode(AstcBc3Mode mode, const VkImageFormatProperties& limits);
     static AstcBc3Mode astcBc3Mode();
-    static AstcBc3Decision astcBc3Decision(const VkImageCreateInfo& createInfo);
+    AstcBc3Decision astcBc3Decision(const VkImageCreateInfo& createInfo) const;
 
     // The decoder of an ASTC image: NewBc3 if decideAstcBc3() said BC3 for it, the default decoder
     // (setAstcDecoder) otherwise. Chosen once per image; see CompressedImageInfo.
@@ -144,7 +144,7 @@ class GpuDecompressionPipelineManager {
     };
 
     VkDescriptorSetLayout getDescriptorSetLayout();
-    VkPipelineLayout getPipelineLayout(bool useBc3);
+    VkPipelineLayout getPipelineLayout();
 
     std::unordered_map<PipelineKey, std::unique_ptr<GpuDecompressionPipeline>, PipelineKeyHash>
         mPipelines;
@@ -153,7 +153,6 @@ class GpuDecompressionPipelineManager {
     VkDevice mDevice = VK_NULL_HANDLE;
     VkDescriptorSetLayout mDescriptorSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
-    VkPipelineLayout mBc3PipelineLayout = VK_NULL_HANDLE;
 };
 
 }  // namespace vk

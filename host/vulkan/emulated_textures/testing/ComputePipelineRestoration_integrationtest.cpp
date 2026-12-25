@@ -22,8 +22,11 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "emulated_textures/gpu_decompression_pipeline.h"
+#include "gfxstream/system/System.h"
 #include "vulkan/testing/VulkanTestHelper.h"
 
 namespace gfxstream {
@@ -123,11 +126,13 @@ class ComputePipelineRestorationTest : public ::testing::Test {
     }
 
     // Creates an arbitrary 128x128 ASTC image
-    void createImage() {
+    virtual void createImage() { createImage(VK_FORMAT_ASTC_4x4_UNORM_BLOCK); }
+
+    void createImage(VkFormat format) {
         VkImageCreateInfo imageInfo = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D,
-            .format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+            .format = format,
             .extent = {128, 128, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
@@ -137,6 +142,7 @@ class ComputePipelineRestorationTest : public ::testing::Test {
                      VK_IMAGE_USAGE_SAMPLED_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
+        imageDesc = astcBc3ImageDesc(imageInfo);
         VK_CHECK(vk->vkCreateImage(device, &imageInfo, nullptr, &image));
 
         VkMemoryRequirements memRequirements;
@@ -171,8 +177,52 @@ class ComputePipelineRestorationTest : public ::testing::Test {
     VkDecoderTestDispatch* vk = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
+    AstcBc3ImageDesc imageDesc;
     VkDeviceMemory imageMemory = VK_NULL_HANDLE;
 };
+
+// A value of ANDROID_EMU_VK_ASTC_BC3, and a format that this mode treats in its own way.
+struct AstcModeParam {
+    const char* name;
+    const char* mode;
+    VkFormat format;
+};
+
+// Transcoding to a BC format uses another shader than decoding to RGBA8. These modes are skipped on
+// hosts that can't run them. That includes Lavapipe, which has no BC images with storage usage. It
+// also supports ASTC itself, so the RGBA8 case doesn't decode anything there either.
+class ComputePipelineRestorationAstcModeTest
+    : public ComputePipelineRestorationTest,
+      public ::testing::WithParamInterface<AstcModeParam> {
+   protected:
+    static constexpr const char* kModeVariable = "ANDROID_EMU_VK_ASTC_BC3";
+
+    void SetUp() override {
+        gfxstream::base::setEnvironmentVariable(kModeVariable, GetParam().mode);
+        ComputePipelineRestorationTest::SetUp();
+        const int mode = static_cast<int>(GpuDecompressionPipelineManager::astcBc3Mode());
+        if (std::to_string(mode) != GetParam().mode) {
+            GTEST_SKIP() << "This host can't run mode " << GetParam().mode;
+        }
+    }
+
+    void TearDown() override {
+        ComputePipelineRestorationTest::TearDown();
+        gfxstream::base::setEnvironmentVariable(kModeVariable, "");
+    }
+
+    void createImage() override {
+        ComputePipelineRestorationTest::createImage(GetParam().format);
+        const auto mode = GpuDecompressionPipelineManager::astcBc3Mode();
+        ASSERT_EQ(decideAstcBc3(mode, imageDesc).bc3, mode != AstcBc3Mode::Off);
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    Modes, ComputePipelineRestorationAstcModeTest,
+    ::testing::Values(AstcModeParam{"Rgba8", "0", VK_FORMAT_ASTC_4x4_UNORM_BLOCK},
+                      AstcModeParam{"Bc3", "2", VK_FORMAT_ASTC_6x6_SRGB_BLOCK}),
+    [](const auto& info) { return std::string(info.param.name); });
 
 TEST_F(ComputePipelineRestorationTest, ShouldNotRestoreDestroyedPipeline) {
     // Create the shader module
@@ -263,7 +313,8 @@ TEST_F(ComputePipelineRestorationTest, ShouldNotRestoreDestroyedPipeline) {
     vk->vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
 }
 
-TEST_F(ComputePipelineRestorationTest, PreservesPushConstantsAndComputeDescriptorsAcrossDecompression) {
+TEST_P(ComputePipelineRestorationAstcModeTest,
+       PreservesPushConstantsAndComputeDescriptorsAcrossDecompression) {
     // Output buffer for reading back push constants from the compute shader.
     VkBuffer outBuffer = VK_NULL_HANDLE;
     VkDeviceMemory outBufferMemory = VK_NULL_HANDLE;
@@ -428,7 +479,8 @@ TEST_F(ComputePipelineRestorationTest, PreservesPushConstantsAndComputeDescripto
     vk->vkFreeMemory(device, outBufferMemory, nullptr);
 }
 
-TEST_F(ComputePipelineRestorationTest, DecompressesAndPreservesPushConstantsOnVkCmdWaitEvents) {
+TEST_P(ComputePipelineRestorationAstcModeTest,
+       DecompressesAndPreservesPushConstantsOnVkCmdWaitEvents) {
     VkBuffer outBuffer = VK_NULL_HANDLE;
     VkDeviceMemory outBufferMemory = VK_NULL_HANDLE;
     vkTest->createBuffer(sizeof(uint32_t) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,

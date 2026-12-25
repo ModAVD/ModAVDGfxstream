@@ -96,6 +96,7 @@ enum class AstcBc3Reason {
     Usage,        // not sampled, or used for something other than sampling or transfers
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
     Samples,
+    NoDispatchBase,  // the guest's VkDevice has no vkCmdDispatchBase (below Vulkan 1.1)
     HostImageLimits,      // more than one sample
 };
 
@@ -124,8 +125,10 @@ struct AstcBc3Decision {
 // without mutable-format, cube, sparse or chained creation requirements. Transfer
 // usages may be present. The shader clamps partial blocks to the mip dimensions.
 // The bounded host check reuses startup properties, not another host query per image.
+// `hasDispatchBase` is about the VkDevice of the image, which can have a lower version than ours.
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
-                             const VkImageFormatProperties* hostBc3 = nullptr);
+                             const VkImageFormatProperties* hostBc3 = nullptr,
+                             bool hasDispatchBase = true);
 
 // Whether some image of `format` can be transcoded to BC3 in `mode`. Format queries have no
 // image; with ColorOnly an image of such a format can get BC3 or RGBA8, so they have to report
@@ -146,6 +149,13 @@ VkExtent2D astcBlockExtent(VkFormat format);
 // the unit tests; keep the two the same.
 inline uint32_t astcBc3SourceTexel(uint32_t pos, uint32_t size) {
     return pos < size ? pos : size - 1;
+}
+
+// The base Z work group for the dispatch of a mip level. The shader needs the exact size of the
+// level, but only knows the number of ASTC blocks. This is what is missing: how many texels of the
+// last block are inside of the level, minus 1, in 4 bits each (a block has at most 12x12 texels).
+inline uint32_t astcBc3BaseGroupZ(uint32_t width, uint32_t height, VkExtent2D block) {
+    return (width - 1) % block.width | ((height - 1) % block.height) << 4;
 }
 
 // What the host GPU offers that the BC3 path needs, gathered once at startup

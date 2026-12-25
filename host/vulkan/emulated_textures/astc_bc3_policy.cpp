@@ -133,7 +133,7 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
 }
 
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
-                             const VkImageFormatProperties* hostBc3) {
+                             const VkImageFormatProperties* hostBc3, bool hasDispatchBase) {
     if (!isAstcLdr(image.format)) return {false, AstcBc3Reason::NotAstc};
     if (mode != AstcBc3Mode::ColorOnly) return {false, AstcBc3Reason::ModeOff};
     // UNORM can contain independent data channels (normals or masks) that BC3 loses.
@@ -151,6 +151,7 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
     }
     if (image.tiling != VK_IMAGE_TILING_OPTIMAL) return {false, AstcBc3Reason::Tiling};
     if (image.samples != VK_SAMPLE_COUNT_1_BIT) return {false, AstcBc3Reason::Samples};
+    if (!hasDispatchBase) return {false, AstcBc3Reason::NoDispatchBase};
     if (hostBc3 && (image.extent.width > hostBc3->maxExtent.width ||
                     image.extent.height > hostBc3->maxExtent.height ||
                     image.extent.depth > hostBc3->maxExtent.depth ||
@@ -200,6 +201,8 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
             return "not optimal tiling";
         case AstcBc3Reason::Samples:
             return "multisampled";
+        case AstcBc3Reason::NoDispatchBase:
+            return "the device has no vkCmdDispatchBase";
         case AstcBc3Reason::HostImageLimits:
             return "outside the host BC3 image limits";
     }

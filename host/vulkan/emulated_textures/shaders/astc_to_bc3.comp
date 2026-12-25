@@ -79,15 +79,23 @@ layout(binding = 1, rgba32ui) writeonly uniform WITH_TYPE(uimage) dstImage;
 
 layout(constant_id = 0) const uint kBlockSizeX = 4;
 layout(constant_id = 1) const uint kBlockSizeY = 4;
-layout(push_constant) uniform MipBounds {
-    uvec2 size;
-} mip;
+
+uvec2 mipSize;  // Size of the mip level in texels
+
+// The source image has one texel per ASTC block. How many texels of the last block are inside of
+// the mip level, minus 1, comes in the base work group: 4 bits each for the width and the height.
+// See CompressedImageInfo::decompress(). Push constants would overwrite those of the guest.
+uvec2 getMipSize() {
+    uvec2 numBlocks = uvec2(imageSize(srcImage).xy);
+    uvec2 lastBlock = uvec2(gl_WorkGroupID.z & 0xf, gl_WorkGroupID.z >> 4);
+    return (numBlocks - 1) * uvec2(kBlockSizeX, kBlockSizeY) + lastBlock + 1;
+}
 
 // Decodes an ASTC-encoded pixel at `texelPos` to RGBA
 uvec4 decodeRGBA(uvec2 texelPos, uint layer) {
     const uvec2 kBlockSize = uvec2(kBlockSizeX, kBlockSizeY);
     // A workgroup always covers 8x8 texels. Repeat edge texels on small mips.
-    texelPos = min(texelPos, mip.size - 1u);
+    texelPos = min(texelPos, mipSize - 1u);
     uvec2 blockPos = texelPos / kBlockSize;
     uvec2 posInBlock = texelPos % kBlockSize;
 
@@ -231,8 +239,9 @@ void main() {
     // Absolute coordinates in the input image
     uvec2 texelCoord = 8 * gl_WorkGroupID.xy + uvec2(4 * (blockId & 0x1) + (texelId % 4),
                                                      2 * (blockId & 0x2) + (texelId / 4));
-    // Layer, for array textures.
-    uint layer = gl_WorkGroupID.z;
+    // Only images with one layer are transcoded.
+    uint layer = 0;
+    mipSize = getMipSize();
 
     uvec4 currentTexel = decodeRGBA(texelCoord, layer);
 
@@ -257,7 +266,7 @@ void main() {
     result.b = endpoints.y | (endpoints.x << 16);
     result.a = subgroupClusteredOr(index << (2 * texelId), 16);
 
-    if (texelId == 0 && all(lessThan(texelCoord, mip.size))) {
+    if (texelId == 0 && all(lessThan(texelCoord, mipSize))) {
         imageStore(dstImage, WITH_TYPE(getPos)(ivec3(texelCoord / 4, layer)), result);
     }
 }
