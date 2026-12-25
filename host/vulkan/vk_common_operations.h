@@ -383,6 +383,8 @@ class VkEmulation {
 
         uint32_t memoryProperty;
         bool initialized = false;
+        // An unbound image whose memory requirements are already known.
+        bool backingPending = false;
 
         VkImage image = VK_NULL_HANDLE;
         VkImageView imageView = VK_NULL_HANDLE;
@@ -610,6 +612,9 @@ class VkEmulation {
                                    uint32_t colorBufferHandle,
                                    bool vulkanOnly, uint32_t memoryProperty, uint32_t mipLevels)
         REQUIRES(mMutex);
+
+    bool bindColorBufferBackingLocked(ColorBufferInfo* info) REQUIRES(mMutex);
+    ColorBufferInfo* findBackedColorBufferLocked(uint32_t handle) REQUIRES(mMutex);
 
     bool teardownVkColorBufferLocked(uint32_t colorBufferHandle) REQUIRES(mMutex);
 
