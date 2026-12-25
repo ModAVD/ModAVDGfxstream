@@ -24,6 +24,7 @@ shaders = [
     ("astc", "Astc"),
     ("astc_to_rgb", "AstcToRgb"),
     ("astc_to_bc3", "AstcToBc3"),
+    ("astc_to_bc7", "AstcToBc7"),
     ("eac_r11_snorm", "EacR11Snorm"),
     ("eac_r11_unorm", "EacR11Unorm"),
     ("eac_rg11_snorm", "EacRG11Snorm"),
@@ -57,7 +58,7 @@ def main():
     for name, prefix in shaders:
         if args.only and name not in args.only:
             continue
-        default_dimensions = (2,) if name == "astc_to_bc3" else (1, 2, 3)
+        default_dimensions = (2,) if name in ("astc_to_bc3", "astc_to_bc7") else (1, 2, 3)
         for dim in dict.fromkeys(args.dimension or default_dimensions):
             cmd = [glslc, f"-DDIM={dim}", "--target-env=vulkan1.1", "-mfmt=num"]
             if dim == 2 and name in ("etc2_rgb8", "etc2_rgba8"):

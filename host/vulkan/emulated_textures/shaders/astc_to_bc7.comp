@@ -1,0 +1,532 @@
+// Compute shader to convert ASTC textures to BC7.
+//
+// BC7 has 8 modes, which differ in how they spend the 128 bits of a 4x4 block. This shader encodes
+// each block with several of them, and keeps the one with the smallest error:
+//   - Mode 6 puts all texels on one line in RGBA: 7 bits per endpoint and channel, one extra low
+//     bit (p-bit) for all channels of an endpoint, and 16 steps. The texels of an ASTC block with
+//     one partition and one weight plane are on such a line already, so this is almost lossless for
+//     them.
+//   - Mode 5 gives one channel its own line and puts the other three on another one: 8 and 7 bits
+//     per endpoint, 4 steps. This is for ASTC blocks with two weight planes: alpha that doesn't
+//     follow the color, normal maps, masks.
+// Blocks that these two modes don't represent well also try:
+//   - Mode 4, which is like mode 5, but with 6 and 5 bits per endpoint, and 8 steps on one line.
+//   - Modes 1 (opaque) and 7 (with alpha), which split the block into two subsets with a line each.
+//     This is for blocks where more than two colors meet, like the edges of text.
+// Blocks of a single color are always exact.
+//
+// The error is measured on the stored values, with the same weight for all channels: a UNORM
+// texture may hold data, and nothing here tells what a channel is for.
+//
+// Format reference: https://registry.khronos.org/DataFormat/specs/1.3/dataformat.1.3.html#BPTC
+//
+// Like astc_to_bc3.comp, this needs subgroups of 16 to 64 lanes: 16 consecutive lanes are the 16
+// texels of a block, and everything that concerns the whole block is a clustered operation. The
+// host check (astcBc3MissingHostSupport) refuses GPUs that may use other sizes. There is no
+// barrier, and every loop has a constant number of iterations.
+
+#version 450 core
+#include "astc_decompressor.glsl"
+#include "common.comp"
+
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, rgba32ui) readonly uniform WITH_TYPE(uimage) srcImage;
+layout(binding = 1, rgba32ui) writeonly uniform WITH_TYPE(uimage) dstImage;
+
+layout(constant_id = 0) const uint kBlockSizeX = 4;
+layout(constant_id = 1) const uint kBlockSizeY = 4;
+
+
+// Try more modes if the error of a block is above this: 4 per value, or a PSNR of 42 dB.
+const uint kGoodError = 4 * 4 * 16;
+
+const bvec4 kAllChannels = bvec4(true);
+
+// The 64 ways to split a block into two subsets. Each one has 16 bits, bit n is the subset of texel
+// n. The first one of a pair is in the low bits.
+const uint kSubsets[32] = {
+    0x8888cccc, 0xecc8eeee, 0xfeecc880, 0xec80fec8, 0xffecc800, 0xe800fe80, 0xff00ffe8, 0xf000fff0,
+    0x008ef710, 0x08ce7100, 0x7310008c, 0x8cce3100, 0x3110088c, 0x366c6666, 0x0ff017e8, 0x399c718e,
+    0xf0f0aaaa, 0x33cc5a5a, 0x55aa3c3c, 0xa55a9696, 0x13c873ce, 0x3bdc324c, 0xc33c6996, 0x06609966,
+    0x04e40272, 0x27204e40, 0x936cc936, 0x639c39c6, 0x9cc69336, 0xe718817e, 0x0fccccf0, 0xee227744};
+
+// The texel of the second subset whose index has one bit less, for each way to split a block.
+const uint kSecondAnchor[64] = {15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+                                15, 2,  8,  2,  2,  8,  8,  15, 2,  8,  2,  2,  8,  8,  2,  2,
+                                15, 15, 6,  8,  2,  8,  15, 15, 2,  8,  2,  2,  2,  15, 15, 6,
+                                6,  2,  6,  8,  15, 15, 2,  2,  15, 15, 15, 15, 15, 2,  2,  15};
+
+// Global variables ////////////////////////////////////////////////////////////////////////////////
+
+uvec2 mipSize;   // Size of the mip level in texels
+uint texelId;    // [0-15] Id of the current texel within the 4x4 block
+uvec4 texel;     // Its color
+uvec4 minTexel;  // Smallest and largest value of each channel in the block
+uvec4 maxTexel;
+
+// How the texels of a block, or of one of its two subsets, are encoded.
+struct Encoding {
+    uint mode;
+    uint error;       // Sum of the squared differences
+    uvec4 endpoint0;  // The endpoints as the decoder expands them, with 8 bits per channel
+    uvec4 endpoint1;
+    uvec4 maxIndex;  // Per channel, since the channels can be on two different lines
+    uvec4 index;     // This one is for the current texel only
+};
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// The source image has one texel per ASTC block. How many texels of the last block are inside of
+// the mip level, minus 1, comes in the base work group: 4 bits each for the width and the height.
+// See CompressedImageInfo::decompress(). Push constants would overwrite those of the guest.
+uvec2 getMipSize() {
+    uvec2 numBlocks = uvec2(imageSize(srcImage).xy);
+    uvec2 lastBlock = uvec2(gl_WorkGroupID.z & 0xf, gl_WorkGroupID.z >> 4);
+    return (numBlocks - 1) * uvec2(kBlockSizeX, kBlockSizeY) + lastBlock + 1;
+}
+
+// Decodes an ASTC-encoded pixel at `texelPos` to RGBA
+uvec4 decodeRGBA(uvec2 texelPos, uint layer) {
+    const uvec2 kBlockSize = uvec2(kBlockSizeX, kBlockSizeY);
+    // A workgroup always covers 8x8 texels. Repeat edge texels on small mips.
+    texelPos = min(texelPos, mipSize - 1u);
+    uvec2 blockPos = texelPos / kBlockSize;
+    uvec2 posInBlock = texelPos % kBlockSize;
+
+    astcBlock = imageLoad(srcImage, WITH_TYPE(getPos)(ivec3(blockPos, layer))).wzyx;
+    astcDecoderInitialize(astcBlock, kBlockSize);
+    return astcDecodeTexel(posInBlock);
+}
+
+// Returns the sum of diff * transpose(diff) over the block.
+mat4 getCovariance(vec4 diff) {
+    return mat4(subgroupClusteredAdd(diff.r * diff, 16), subgroupClusteredAdd(diff.g * diff, 16),
+                subgroupClusteredAdd(diff.b * diff, 16), subgroupClusteredAdd(diff.a * diff, 16));
+}
+
+// Returns the direction in which colors with this covariance matrix vary the most, or 0 if they are
+// all the same.
+vec4 getPrincipalAxis(mat4 cov) {
+    float trace = cov[0][0] + cov[1][1] + cov[2][2] + cov[3][3];
+    if (trace == 0.0) return vec4(0.0);
+
+    // All columns of a high power of the matrix point along the principal axis. This is a power
+    // iteration with 4 start vectors at once: a single one could be perpendicular to the axis.
+    cov /= trace;  // Keeps the result in the range of a float
+    for (int i = 0; i < 4; ++i) cov = cov * cov;
+
+    // The largest column is the most accurate one.
+    vec4 axis = cov[0];
+    float largest = cov[0][0];
+    for (int i = 1; i < 4; ++i) {
+        if (cov[i][i] > largest) {
+            largest = cov[i][i];
+            axis = cov[i];
+        }
+    }
+    return normalize(axis);
+}
+
+// Returns where the texel is on a line, from 0 (the first texel along the axis) to 1 (the last
+// one). diff: difference to the mean. 0 for texels that aren't on this line: the mean is always
+// between the two ends, so they don't change the result.
+float getPosition(vec4 diff, vec4 axis) {
+    float projection = dot(diff, axis);
+    float first = subgroupClusteredMin(projection, 16);
+    float last = subgroupClusteredMax(projection, 16);
+    return (projection - first) / max(last - first, 1.0 / 256.0);
+}
+
+// Expands values of 4 to 8 bits to 8 bits like the decoder does, by repeating the high bits.
+uvec4 expandBits(uvec4 value, uvec4 numBits) {
+    return value << (8 - numBits) | value >> (2 * numBits - 8);
+}
+
+// Rounds an endpoint to a value that can be stored in `numBits` bits.
+uvec4 quantize(vec4 endpoint, uvec4 numBits) {
+    return expandBits(uvec4(round(endpoint * vec4((uvec4(1) << numBits) - 1) / 255.0)), numBits);
+}
+
+// The same, but the lowest bit is given.
+uvec4 quantizeWithPBit(vec4 endpoint, uint numBits, uint pBit) {
+    uint maxHighBits = (1 << (numBits - 1)) - 1;
+    vec4 highBits = (endpoint * float((1 << numBits) - 1) / 255.0 - pBit) * 0.5;
+    return expandBits(uvec4(clamp(round(highBits), 0.0, maxHighBits)) << 1 | pBit, uvec4(numBits));
+}
+
+float distanceSquared(uvec4 a, vec4 b) {
+    vec4 d = vec4(a) - b;
+    return dot(d, d);
+}
+
+// Rounds the two endpoints of a line to values that `mode` can store.
+void quantizeEndpoints(uint mode, bvec4 isOnAxis, vec4 endpoint0, vec4 endpoint1, out uvec4 result0,
+                       out uvec4 result1) {
+    if (mode == 4 || mode == 5) {
+        uvec4 numBits =
+            mode == 4 ? mix(uvec4(6), uvec4(5), isOnAxis) : mix(uvec4(8), uvec4(7), isOnAxis);
+        result0 = quantize(endpoint0, numBits);
+        result1 = quantize(endpoint1, numBits);
+        return;
+    }
+
+    uint numBits = mode == 6 ? 8 : (mode == 1 ? 7 : 6);
+    uvec4 even0 = quantizeWithPBit(endpoint0, numBits, 0);
+    uvec4 even1 = quantizeWithPBit(endpoint1, numBits, 0);
+    uvec4 odd0 = quantizeWithPBit(endpoint0, numBits, 1);
+    uvec4 odd1 = quantizeWithPBit(endpoint1, numBits, 1);
+    if (mode == 1) even0.a = even1.a = odd0.a = odd1.a = 255;  // It has no alpha
+    vec2 evenError = vec2(distanceSquared(even0, endpoint0), distanceSquared(even1, endpoint1));
+    vec2 oddError = vec2(distanceSquared(odd0, endpoint0), distanceSquared(odd1, endpoint1));
+    if (mode == 1) {  // Its endpoints share the p-bit
+        evenError += evenError.yx;
+        oddError += oddError.yx;
+    }
+    bvec2 isOdd = lessThan(oddError, evenError);
+    // Fully opaque and fully transparent blocks must stay exactly that.
+    if (mode == 6 && minTexel.a == 255) isOdd = bvec2(true);
+    if (maxTexel.a == 0) isOdd = bvec2(false);
+    result0 = isOdd.x ? odd0 : even0;
+    result1 = isOdd.y ? odd1 : even1;
+}
+
+// Encodes the block, or one of its subsets.
+// isInSubset: whether the current texel belongs to it
+// mean: average color
+// isOnAxis: the channels that share a line. The other channel has its own one, if there is one.
+// position: where the texel is on its line, for each channel
+Encoding encode(uint mode, uvec4 maxIndex, bool isInSubset, vec4 mean, bvec4 isOnAxis,
+                vec4 position) {
+    // Given the index of each texel, the best endpoints are the solution of a small least squares
+    // problem.
+    vec4 weight1 = round(position * maxIndex) / maxIndex;
+    vec4 weight0 = 1.0 - weight1;
+    if (!isInSubset) weight0 = weight1 = vec4(0.0);
+    vec4 diff = vec4(texel) - mean;
+    vec4 a = subgroupClusteredAdd(weight0 * weight0, 16);
+    vec4 b = subgroupClusteredAdd(weight0 * weight1, 16);
+    vec4 c = subgroupClusteredAdd(weight1 * weight1, 16);
+    vec4 sum0 = subgroupClusteredAdd(weight0 * diff, 16);
+    vec4 sum1 = subgroupClusteredAdd(weight1 * diff, 16);
+    // The determinant is only 0 if all texels are at the same position. Then b, c and sum1 are 0
+    // too, and both endpoints become the mean.
+    vec4 determinant = max(a * c - b * b, 1.0 / 256.0);
+    vec4 endpoint0 = clamp(mean + (c * sum0 - b * sum1) / determinant, 0.0, 255.0);
+    vec4 endpoint1 = clamp(mean + (a * sum1 - b * sum0) / determinant, 0.0, 255.0);
+
+    Encoding result;
+    result.mode = mode;
+    result.maxIndex = maxIndex;
+    quantizeEndpoints(mode, isOnAxis, endpoint0, endpoint1, result.endpoint0, result.endpoint1);
+
+    // Pick the index again, now that we know the endpoints that the decoder will use.
+    endpoint0 = vec4(result.endpoint0);
+    vec4 line = vec4(result.endpoint1) - endpoint0;
+    vec4 projection = (vec4(texel) - endpoint0) * line;
+    vec4 lengthSquared = line * line;
+    vec4 axisMask = vec4(isOnAxis);
+    float axisPosition = dot(projection, axisMask) / max(dot(lengthSquared, axisMask), 1.0);
+    position = mix(projection / max(lengthSquared, 1.0), vec4(axisPosition), isOnAxis);
+    result.index = uvec4(round(clamp(position, 0.0, 1.0) * maxIndex));
+
+    // This formula gives the same weights as the tables in the spec, for 2, 3 and 4 bits.
+    uvec4 weight = (result.index * 64 + maxIndex / 2) / maxIndex;
+    uvec4 decoded = (result.endpoint0 * (64 - weight) + result.endpoint1 * weight + 32) >> 6;
+    ivec4 error = ivec4(decoded) - ivec4(texel);
+    error *= error;
+    result.error =
+        subgroupClusteredAdd(isInSubset ? uint(error.r + error.g + error.b + error.a) : 0, 16);
+    return result;
+}
+
+// Encodes a block in which all texels have the same color, without any loss. Mode 5 has 8 bits for
+// alpha. It has 7 bits for the other channels, but index 1 between two neighbouring values gives
+// the ones that are missing.
+Encoding encodeSolidBlock() {
+    // Expanded 7-bit values are symmetric: if x is one of them, 255 - x is one too.
+    bvec3 isMirrored = greaterThan(texel.rgb, uvec3(127));
+    uvec3 color = mix(texel.rgb, 255 - texel.rgb, isMirrored);
+
+    // Only the high 7 bits of the endpoints are stored. If `color` is even they are the same.
+    Encoding result;
+    result.mode = 5;
+    result.error = 0;
+    result.endpoint0 = uvec4(mix(color, 255 - color, isMirrored), texel.a);
+    result.endpoint1 = uvec4(mix(color + 1, 254 - color, isMirrored), texel.a);
+    result.maxIndex = uvec4(3);
+    result.index = uvec4(1, 1, 1, 0);
+    return result;
+}
+
+// Returns the subset (0 or 1) that a texel belongs to.
+uint getSubset(uint splitId, uint texelId) {
+    return bitfieldExtract(kSubsets[splitId / 2], int(16 * (splitId % 2) + texelId), 1);
+}
+
+// Estimates how much of the variance of a subset isn't on its principal axis.
+// sum: sum of the colors
+// squares, products1, products2: sums of the 10 different products of two channels
+float getOffAxisVariance(float count, vec4 sum, vec4 squares, vec4 products1, vec2 products2) {
+    squares -= sum * sum / count;
+    products1 -= sum * sum.gbar / count;
+    products2 -= sum.rg * sum.ba / count;
+    // This would be the trace minus the largest eigenvalue of the covariance matrix. The Frobenius
+    // norm is close to that eigenvalue when the others are small, and those are the subsets that we
+    // are looking for.
+    return squares.r + squares.g + squares.b + squares.a -
+           sqrt(dot(squares, squares) +
+                2.0 * (dot(products1, products1) + dot(products2, products2)));
+}
+
+// Returns the best of the 64 ways to split the block into two subsets. Each texel tries 4 of them.
+// diff: difference to the mean of the block
+uint findBestSplit(vec4 diff) {
+    uint firstLane = gl_SubgroupInvocationID - texelId;
+    vec4 diffs[16];
+    vec4 allSquares = vec4(0.0);
+    vec4 allProducts1 = vec4(0.0);
+    vec2 allProducts2 = vec2(0.0);
+    for (uint i = 0; i < 16; ++i) {
+        diffs[i] = subgroupShuffle(diff, firstLane + i);
+        allSquares += diffs[i] * diffs[i];
+        allProducts1 += diffs[i] * diffs[i].gbar;
+        allProducts2 += diffs[i].rg * diffs[i].ba;
+    }
+
+    uint best = 0;
+    float smallest = 1e30;
+    for (uint splitId = 4 * texelId; splitId < 4 * texelId + 4; ++splitId) {
+        uint subsets = kSubsets[splitId / 2] >> (16 * (splitId % 2));
+        float count = 0.0;
+        vec4 sum = vec4(0.0);
+        vec4 squares = vec4(0.0);
+        vec4 products1 = vec4(0.0);
+        vec2 products2 = vec2(0.0);
+        for (uint i = 0; i < 16; ++i) {
+            // Multiplying with 0 or 1 is faster than a branch here.
+            float isInSubset = float((subsets >> i) & 1);
+            vec4 d = diffs[i] * isInSubset;
+            count += isInSubset;
+            sum += d;
+            squares += d * diffs[i];
+            products1 += d * diffs[i].gbar;
+            products2 += d.rg * diffs[i].ba;
+        }
+        // The differences of the whole block add up to 0.
+        float variance = getOffAxisVariance(count, sum, squares, products1, products2) +
+                         getOffAxisVariance(16.0 - count, -sum, allSquares - squares,
+                                            allProducts1 - products1, allProducts2 - products2);
+        if (variance < smallest) {
+            smallest = variance;
+            best = splitId;
+        }
+    }
+    return subgroupClusteredMin(smallest == subgroupClusteredMin(smallest, 16) ? best : 63, 16);
+}
+
+Encoding encodeSubset(uint mode, bool isInSubset) {
+    float count = subgroupClusteredAdd(isInSubset ? 1.0 : 0.0, 16);
+    vec4 mean = subgroupClusteredAdd(isInSubset ? vec4(texel) : vec4(0.0), 16) / count;
+    vec4 diff = isInSubset ? vec4(texel) - mean : vec4(0.0);
+    vec4 axis = getPrincipalAxis(getCovariance(diff));
+    return encode(mode, uvec4(mode == 1 ? 7 : 3), isInSubset, mean, kAllChannels,
+                  vec4(getPosition(diff, axis)));
+}
+
+// The index of one texel per line, the anchor, is stored without its top bit, which must be 0. If
+// it isn't, swap the endpoints and mirror the indices. This decodes to the same colors.
+void clearTopBitOfAnchor(inout Encoding e, uint anchor) {
+    uvec4 anchorIndex = subgroupClusteredMax(texelId == anchor ? e.index : uvec4(0), 16);
+    bvec4 isSwapped = greaterThan(anchorIndex, e.maxIndex / 2);
+    uvec4 endpoint0 = e.endpoint0;
+    e.endpoint0 = mix(endpoint0, e.endpoint1, isSwapped);
+    e.endpoint1 = mix(e.endpoint1, endpoint0, isSwapped);
+    e.index = mix(e.index, e.maxIndex - e.index, isSwapped);
+}
+
+// Writes the low `numBits` bits of `value` to the block and moves `offset` behind them. The bits
+// must be 0 before.
+void putBits(inout uvec4 bits, inout uint offset, uint numBits, uint value) {
+    uint i = offset / 32;
+    uint shift = offset % 32;
+    bits[i] |= value << shift;
+    if (shift + numBits > 32) bits[i + 1] |= value >> (32 - shift);
+    offset += numBits;
+}
+
+// Writes the index of the current texel to an array that starts at `offset`. The first texel's
+// index has one bit less, and so has the one of `secondAnchor`, if there is one (it is 16
+// otherwise).
+void putIndex(inout uvec4 bits, uint offset, uint numBits, uint secondAnchor, uint index) {
+    offset += numBits * texelId - uint(texelId > 0) - uint(texelId > secondAnchor);
+    numBits -= uint(texelId == 0 || texelId == secondAnchor);
+    putBits(bits, offset, numBits, index);
+}
+
+// The pack functions return the bits of the block that the current texel contributes: its own
+// index, and from the first texel also everything that isn't an index. A bitwise or of all texels
+// gives the whole block. The mode must be a constant, so that the compiler can work out all bit
+// positions. This makes them a lot faster.
+
+// For modes 4 and 5.
+// ownChannel: the channel that has its own line
+uvec4 packTwoLines(const uint mode, Encoding e, uint ownChannel) {
+    // The format only has a separate line for alpha. The decoder swaps the channels afterwards.
+    uvec4 channels = uvec4(0, 1, 2, ownChannel);
+    if (ownChannel < 3) channels[ownChannel] = 3;
+    uint colorChannel = channels.r;
+    uint colorBits = mode == 4 ? 5 : 7;
+
+    uvec4 bits = uvec4(1 << mode, 0, 0, 0);
+    uint offset = mode + 1;
+    putBits(bits, offset, 2, (ownChannel + 1) % 4);
+    if (mode == 4) putBits(bits, offset, 1, e.maxIndex[colorChannel] == 7 ? 1 : 0);
+    for (uint i = 0; i < 4; ++i) {
+        uint numBits = i < 3 ? colorBits : colorBits + 1;
+        putBits(bits, offset, numBits, e.endpoint0[channels[i]] >> (8 - numBits));
+        putBits(bits, offset, numBits, e.endpoint1[channels[i]] >> (8 - numBits));
+    }
+
+    if (texelId != 0) bits = uvec4(0);
+
+    // The first index array always has 2 bits per index. In mode 4, the other one has 3.
+    uint firstChannel = e.maxIndex[colorChannel] == 7 ? ownChannel : colorChannel;
+    uint secondChannel = e.maxIndex[colorChannel] == 7 ? colorChannel : ownChannel;
+    putIndex(bits, offset, 2, 16, e.index[firstChannel]);
+    putIndex(bits, offset + 31, mode == 4 ? 3 : 2, 16, e.index[secondChannel]);
+    return bits;
+}
+
+// For modes 1, 6 and 7, the ones with p-bits.
+// e: encoding of the two subsets. Mode 6 has only the first one.
+// splitId: how the block is split into subsets
+uvec4 packWithPBits(const uint mode, Encoding e[2], uint splitId) {
+    uint numSubsets = mode == 6 ? 1 : 2;
+    uint endpointBits = mode == 6 ? 7 : (mode == 1 ? 6 : 5);  // Without the p-bit
+    uint indexBits = mode == 6 ? 4 : (mode == 1 ? 3 : 2);
+    uint pBitPos = 7 - endpointBits;
+
+    uvec4 bits = uvec4(1 << mode, 0, 0, 0);
+    uint offset = mode + 1;
+    if (numSubsets == 2) putBits(bits, offset, 6, splitId);
+    for (uint channel = 0; channel < (mode == 1 ? 3 : 4); ++channel) {
+        for (uint i = 0; i < numSubsets; ++i) {
+            putBits(bits, offset, endpointBits, e[i].endpoint0[channel] >> (8 - endpointBits));
+            putBits(bits, offset, endpointBits, e[i].endpoint1[channel] >> (8 - endpointBits));
+        }
+    }
+    for (uint i = 0; i < numSubsets; ++i) {
+        putBits(bits, offset, 1, bitfieldExtract(e[i].endpoint0.r, int(pBitPos), 1));
+        if (mode != 1) putBits(bits, offset, 1, bitfieldExtract(e[i].endpoint1.r, int(pBitPos), 1));
+    }
+
+    if (texelId != 0) bits = uvec4(0);
+
+    uint subset = numSubsets == 2 ? getSubset(splitId, texelId) : 0;
+    uint secondAnchor = numSubsets == 2 ? kSecondAnchor[splitId] : 16;
+    putIndex(bits, offset, indexBits, secondAnchor, e[subset].index.r);
+    return bits;
+}
+
+// Encodes the block. Returns the bits that the current texel contributes, like the pack functions.
+uvec4 encodeBlock() {
+    minTexel = subgroupClusteredMin(texel, 16);
+    maxTexel = subgroupClusteredMax(texel, 16);
+    if (minTexel == maxTexel) return packTwoLines(5, encodeSolidBlock(), 3);
+
+    vec4 mean = vec4(subgroupClusteredAdd(texel, 16)) / 16.0;
+    vec4 diff = vec4(texel) - mean;
+    mat4 cov = getCovariance(diff);
+    vec4 variances = vec4(cov[0][0], cov[1][1], cov[2][2], cov[3][3]);
+
+    // One channel can have its own line (0 to 3), or none (4). Let the first 5 texels of the block
+    // look at one of these cases each, and find the axis for the remaining channels.
+    uint candidate = min(texelId, 4);
+    bvec4 isOnAxis = notEqual(uvec4(0, 1, 2, 3), uvec4(candidate));
+    cov = matrixCompMult(cov, outerProduct(vec4(isOnAxis), vec4(isOnAxis)));
+    vec4 axis = getPrincipalAxis(cov);
+    uint firstLane = gl_SubgroupInvocationID - texelId;
+
+    Encoding best[2];
+    best[0] = encode(6, uvec4(15), true, mean, kAllChannels,
+                     vec4(getPosition(diff, subgroupShuffle(axis, firstLane + 4))));
+
+    // The best channel to separate is the one that leaves the least variance outside of the two
+    // lines, that is, the most on them.
+    float axisVariance = dot(axis, cov * axis);
+    float ownVariance = candidate < 4 ? variances[candidate] : 0.0;
+    float score = candidate < 4 ? axisVariance + ownVariance : -1.0;
+    uint ownChannel =
+        subgroupClusteredMin(score == subgroupClusteredMax(score, 16) ? candidate : 3, 16);
+    isOnAxis = notEqual(uvec4(0, 1, 2, 3), uvec4(ownChannel));
+    vec4 position =
+        mix(vec4(texel - minTexel) / max(vec4(maxTexel - minTexel), 1.0),
+            vec4(getPosition(diff, subgroupShuffle(axis, firstLane + ownChannel))), isOnAxis);
+    Encoding other = encode(5, uvec4(3), true, mean, isOnAxis, position);
+    if (other.error < best[0].error) best[0] = other;
+
+    uint splitId = 0;
+    if (best[0].error > kGoodError) {
+        // Give the finer steps to the line with the larger variance.
+        bool isAxisFiner = subgroupShuffle(axisVariance > ownVariance, firstLane + ownChannel);
+        uvec4 maxIndex = mix(uvec4(3), uvec4(7), equal(isOnAxis, bvec4(isAxisFiner)));
+        other = encode(4, maxIndex, true, mean, isOnAxis, position);
+        if (other.error < best[0].error) best[0] = other;
+
+        uint mode = minTexel.a == 255 ? 1 : 7;
+        splitId = findBestSplit(diff);
+        uint subset = getSubset(splitId, texelId);
+        Encoding first = encodeSubset(mode, subset == 0);
+        Encoding second = encodeSubset(mode, subset == 1);
+        if (first.error + second.error < best[0].error) {
+            clearTopBitOfAnchor(second, kSecondAnchor[splitId]);
+            best[0] = first;
+            best[1] = second;
+        }
+    }
+
+    clearTopBitOfAnchor(best[0], 0);
+    switch (best[0].mode) {
+        case 1:
+            return packWithPBits(1, best, splitId);
+        case 4:
+            return packTwoLines(4, best[0], ownChannel);
+        case 5:
+            return packTwoLines(5, best[0], ownChannel);
+        case 6:
+            return packWithPBits(6, best, splitId);
+        default:
+            return packWithPBits(7, best, splitId);
+    }
+}
+
+void main() {
+    // Clusters of 16 lanes are undefined behavior in smaller subgroups. The host check should have
+    // refused such a GPU. No picture is better than a GPU that hangs.
+    if (gl_NumSubgroups > gl_WorkGroupSize.x / 16) return;
+
+    // See astc_to_bc3.comp for why this doesn't use gl_LocalInvocationID. gl_SubgroupSize may be a
+    // fixed number that isn't the actual size, so work that out from the number of subgroups.
+    uint subgroupSize = gl_WorkGroupSize.x / gl_NumSubgroups;
+    uint localId = gl_SubgroupID * subgroupSize + gl_SubgroupInvocationID;
+
+    uint blockId = localId / 16;  // [0-3]  Id of the 4x4 block we're working on
+    texelId = localId % 16;       // [0-15] Id of the texel within the 4x4 block
+
+    // Absolute coordinates in the input image
+    uvec2 texelCoord = 8 * gl_WorkGroupID.xy + uvec2(4 * (blockId & 0x1) + (texelId % 4),
+                                                     2 * (blockId & 0x2) + (texelId / 4));
+    // Only images with one layer are transcoded.
+    uint layer = 0;
+    mipSize = getMipSize();
+
+    texel = decodeRGBA(texelCoord, layer);
+    uvec4 result = subgroupClusteredOr(encodeBlock(), 16);
+    if (texelId == 0 && all(lessThan(texelCoord, mipSize))) {
+        imageStore(dstImage, WITH_TYPE(getPos)(ivec3(texelCoord / 4, layer)), result);
+    }
+}

@@ -33,6 +33,9 @@ inline constexpr uint32_t AstcToBc3_2D[] = {
 inline constexpr uint32_t AstcToBc3_3D[] = {
 #include "compiled/AstcToBc3_3D.inl"
 };
+inline constexpr uint32_t AstcToBc7_2D[] = {
+#include "compiled/AstcToBc7_2D.inl"
+};
 inline constexpr uint32_t AstcToRgb_1D[] = {
 #include "compiled/AstcToRgb_1D.inl"
 };
