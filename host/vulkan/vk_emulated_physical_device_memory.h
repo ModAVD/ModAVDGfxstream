@@ -41,6 +41,9 @@ class EmulatedPhysicalDeviceMemoryProperties {
     struct HostMemoryInfo {
         uint32_t index;
         VkMemoryType memoryType;
+        // Keep the original driver values for diagnostics even when emulating host visibility.
+        VkMemoryPropertyFlags hostPropertyFlags;
+        VkDeviceSize heapSize;
     };
     std::optional<HostMemoryInfo> getHostMemoryInfoFromHostMemoryTypeIndex(
         uint32_t hostMemoryTypeIndex) const;

@@ -9111,6 +9111,15 @@ class VkDecoderGlobalState::Impl {
                 return vk->vkAllocateMemory(device, &hostAllocInfo, nullptr, pMemory);
             });
         if (result != VK_SUCCESS) {
+            const auto& host = plan.hostMemoryInfo;
+            GFXSTREAM_ERROR(
+                "vkAllocateMemory failed: %s (%d), guestSize=%" PRIu64
+                ", guestMemoryTypeIndex=%u, hostSize=%" PRIu64
+                ", hostMemoryTypeIndex=%u, hostPropertyFlags=0x%x, hostHeapIndex=%u, "
+                "hostHeapSize=%" PRIu64,
+                string_VkResult(result), static_cast<int>(result), pAllocateInfo->allocationSize,
+                pAllocateInfo->memoryTypeIndex, plan.allocationSize, host.index,
+                host.hostPropertyFlags, host.memoryType.heapIndex, host.heapSize);
             return result;
         }
 #if !defined(_WIN32)

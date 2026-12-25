@@ -311,9 +311,12 @@ EmulatedPhysicalDeviceMemoryProperties::getHostMemoryInfoFromHostMemoryTypeIndex
         return std::nullopt;
     }
 
+    const auto& type = mHostMemoryProperties.memoryTypes[hostMemoryTypeIndex];
     return HostMemoryInfo{
         .index = hostMemoryTypeIndex,
-        .memoryType = mHostMemoryProperties.memoryTypes[hostMemoryTypeIndex],
+        .memoryType = type,
+        .hostPropertyFlags = type.propertyFlags,
+        .heapSize = mHostMemoryProperties.memoryHeaps[type.heapIndex].size,
     };
 }
 
@@ -324,17 +327,14 @@ EmulatedPhysicalDeviceMemoryProperties::getHostMemoryInfoFromGuestMemoryTypeInde
         return std::nullopt;
     }
 
-    uint32_t hostMemoryTypeIndex = mGuestMemoryTypes[guestMemoryTypeIndex].hostMemoryTypeIndex;
+    auto info = getHostMemoryInfoFromHostMemoryTypeIndex(
+        mGuestMemoryTypes[guestMemoryTypeIndex].hostMemoryTypeIndex);
 
     // The host type with its host visibility withheld, so no host visible emulation.
-    if (guestMemoryTypeIndex == mGuestAppleSystemBlobMemoryTypeIndex) {
-        return HostMemoryInfo{
-            .index = hostMemoryTypeIndex,
-            .memoryType = mGuestMemoryProperties.memoryTypes[guestMemoryTypeIndex],
-        };
+    if (info && guestMemoryTypeIndex == mGuestAppleSystemBlobMemoryTypeIndex) {
+        info->memoryType = mGuestMemoryProperties.memoryTypes[guestMemoryTypeIndex];
     }
-
-    return getHostMemoryInfoFromHostMemoryTypeIndex(hostMemoryTypeIndex);
+    return info;
 }
 
 void EmulatedPhysicalDeviceMemoryProperties::transformToGuestMemoryRequirements(
