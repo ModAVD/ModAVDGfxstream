@@ -677,6 +677,10 @@ AddressSpaceGraphicsContext::AddressSpaceGraphicsContext(
         .getPtr = [](uint64_t physAddr) {
             return (char*)sAddressSpaceDeviceGetHostPtr(physAddr);
         },
+        .forgetWakeup = [this] {
+            std::lock_guard<std::mutex> lock(mConsumerStateMutex);
+            mConsumerState.wakeupRequested = false;
+        },
       },
       mConsumerInterface(sGlobals()->getConsumerInterface()) {
     if (create.fromSnapshot) {

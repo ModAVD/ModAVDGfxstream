@@ -53,9 +53,14 @@ using GetPtrCallback =
 
 using GetConfigCallback = std::function<void()>;
 
+// Forgets the pings so far, so that they do not end the next onUnavailableRead().
+// Only for a consumer that looks at the rings once more before it calls that.
+using ForgetWakeupCallback = std::function<void()>;
+
 struct ConsumerCallbacks {
     OnUnavailableReadCallback onUnavailableRead;
     GetPtrCallback getPtr;
+    ForgetWakeupCallback forgetWakeup;  // Optional.
 };
 
 static constexpr const size_t kAsgConsumerRingStorageSize = 12288;

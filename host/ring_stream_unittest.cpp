@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -161,12 +162,44 @@ TEST(RingStreamAwakeTest, ZeroSelectsOriginalWaitAndStateTransition) {
         EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_NEED_NOTIFY);
         return AsgOnUnavailableReadStatus::kExit;
     };
+    // The original wait does not look at the rings again, so it needs every ping.
+    info.callbacks.forgetWakeup = [] { ADD_FAILURE(); };
     RingStream stream(info, 4096, parseAsgAwakeSpinUs("0"));
     char buf[64] = {};
     EXPECT_EQ(stream.read(buf, sizeof(buf)), 0u);
     EXPECT_EQ(waitCalls, 1);
     // Preserve the unmodified reader's last stored value in this control case.
     EXPECT_EQ(*guest.host_state, ASG_HOST_STATE_CAN_CONSUME);
+}
+
+TEST(RingStreamAwakeTest, DataOfAForgottenPingIsFoundBeforeSleeping) {
+    std::vector<char> ring(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> aux(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    auto guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
+    int forgotten = 0;
+    info.callbacks.forgetWakeup = [&] {
+        // Not published yet, so the pings that NEED_NOTIFY causes are not forgotten.
+        EXPECT_EQ(__atomic_load_n(&guest.to_host->state, __ATOMIC_ACQUIRE),
+                  ASG_HOST_STATE_RENDERING);
+        if (++forgotten == 1) {
+            const struct asg_type1_xfer xfer = {0, 8};
+            EXPECT_EQ(ring_buffer_write(guest.to_host, &xfer, sizeof(xfer), 1), 1);
+        }
+    };
+    int waits = 0;
+    info.callbacks.onUnavailableRead = [&] {
+        ++waits;
+        return AsgOnUnavailableReadStatus::kExit;
+    };
+    RingStream stream(info, 4096, 1);
+    char buf[64] = {};
+    EXPECT_EQ(stream.read(buf, sizeof(buf)), 8u);
+    EXPECT_EQ(waits, 0);
+    EXPECT_EQ(stream.read(buf, sizeof(buf)), 0u);
+    EXPECT_EQ(waits, 1);
+    EXPECT_EQ(forgotten, 2);
 }
 
 // One ASG context whose guest can disappear at any point, and the thread that works on its
@@ -356,6 +389,226 @@ TEST_P(RingStreamExitTest, QueuedDataIsReadBeforeExit) {
 INSTANTIATE_TEST_SUITE_P(AwakeSpinUs, RingStreamExitTest,
                          ::testing::Values(0u, kAsgAwakeSpinUsDefault),
                          ::testing::PrintToStringParamName());
+
+// An AddressSpaceGraphicsContext, a thread that reads its RingStream like RenderThread::main(),
+// and the guest that sends it one number after the other.
+class AsgWakeupTest : public ::testing::Test {
+  protected:
+    void TearDown() override {
+        stop();
+        AddressSpaceGraphicsContext::clear();
+        AddressSpaceGraphicsContext::setConsumer({});
+    }
+
+    void start(uint32_t awakeSpinUs) {
+        mWaits = mWakeups = 0;
+        mReceived = 0;
+        createContext(ConsumerInterface{
+            .create = [this, awakeSpinUs](const AsgConsumerCreateInfo& info,
+                                          Stream*) -> ConsumerHandle {
+                AsgConsumerCreateInfo counted = info;
+                counted.callbacks.onUnavailableRead = [this,
+                                                       wait = info.callbacks.onUnavailableRead] {
+                    update([this] { ++mWaits; });
+                    const auto status = wait();
+                    update([this] { ++mWakeups; });
+                    return status;
+                };
+                mStream = std::make_unique<RingStream>(counted, 4096, awakeSpinUs);
+                mThread = std::thread([this] { readUntilExit(); });
+                return this;
+            },
+            .destroy = [this](ConsumerHandle) {
+                mStream->requestExit();
+                mThread.join();
+            },
+            .preSave = [this](ConsumerHandle) { mStream->pausePreSnapshot(); },
+            .postSave = [this](ConsumerHandle) {
+                mStream->resume();
+                update([this] { mPaused = false; });
+            },
+            .waitForPause = [this](ConsumerHandle) {
+                return waitUntil([this] { return mPaused; });
+            },
+        });
+    }
+
+    void createContext(ConsumerInterface consumer) {
+        // The context insists on these.
+        consumer.globalPreSave = [] {};
+        consumer.save = [](ConsumerHandle, Stream*) {};
+        consumer.globalPostSave = [] {};
+        AddressSpaceGraphicsContext::setConsumer(consumer);
+        mStorage.assign(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+        AddressSpaceCreateInfo info = {};
+        info.handle = 1;
+        info.type = static_cast<uint32_t>(AddressSpaceDeviceType::VirtioGpuGraphics);
+        info.createRenderThread = true;
+        info.externalAddr = mStorage.data();
+        info.externalAddrSize = mStorage.size();
+        mContext = std::make_unique<AddressSpaceGraphicsContext>(info);
+        mGuest = AttachGuestContext(mStorage.data(), mStorage.data() + kAsgConsumerRingStorageSize,
+                                    kAsgWriteBufferSize);
+    }
+
+    void stop() {
+        update([this] { mHeld = false; });
+        mContext.reset();
+        mStream.reset();
+    }
+
+    void ping() {
+        AddressSpaceDevicePingInfo info = {.metadata = ASG_NOTIFY_AVAILABLE};
+        mContext->perform(&info);
+    }
+
+    void send(uint32_t number) {
+        std::memcpy(mGuest.buffer, &number, sizeof(number));
+        const struct asg_type1_xfer xfer = {0, sizeof(number)};
+        EXPECT_EQ(ring_buffer_write(mGuest.to_host, &xfer, sizeof(xfer), 1), 1);
+    }
+
+    uint32_t hostState() const { return __atomic_load_n(&mGuest.to_host->state, __ATOMIC_SEQ_CST); }
+
+    // Leaves the reader awake, between two reads, with a ping that came after it woke up.
+    void sendAndPingTwice(uint32_t number) {
+        update([this] { mHeld = true; });
+        send(number);
+        ping();
+        EXPECT_TRUE(waitUntil([&] { return mReceived == number; }));
+        ping();
+    }
+
+    void update(std::function<void()> change) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        change();
+        mCv.notify_all();
+    }
+
+    bool waitUntil(std::function<bool()> condition,
+                   std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        std::unique_lock<std::mutex> lock(mMutex);
+        return mCv.wait_for(lock, timeout, condition);
+    }
+
+    std::unique_ptr<AddressSpaceGraphicsContext> mContext;
+    struct asg_context mGuest = {};
+    std::atomic<uint32_t> mReceived{0};
+    int mWaits = 0;    // Calls of onUnavailableRead(),
+    int mWakeups = 0;  // and how many of them returned.
+    bool mHeld = false;
+
+  private:
+    void readUntilExit() {
+        uint32_t number = 0;
+        while (true) {
+            const size_t size = mStream->read(&number, sizeof(number));
+            const bool paused = !size && mStream->consumeAbortedReadForSnapshot();
+            if (!size && !paused) return;
+            update([&] {
+                if (size) mReceived = number;
+                mPaused = paused;
+            });
+            std::unique_lock<std::mutex> lock(mMutex);
+            mCv.wait(lock, [this] { return !mHeld && !mPaused; });
+        }
+    }
+
+    std::vector<char> mStorage;
+    std::unique_ptr<RingStream> mStream;
+    std::thread mThread;
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    bool mPaused = false;
+};
+
+TEST_F(AsgWakeupTest, PingWhileAwakeDoesNotCauseAnotherPass) {
+    start(kAsgAwakeSpinUsDefault);
+    ASSERT_TRUE(waitUntil([this] { return mWaits == 1; }));
+    sendAndPingTwice(1);
+    update([this] { mHeld = false; });
+    ASSERT_TRUE(waitUntil([this] { return mWaits == 2; }));
+    EXPECT_FALSE(waitUntil([this] { return mWakeups == 2; }, std::chrono::milliseconds(50)));
+
+    // It is asleep, and the next ping wakes it up.
+    EXPECT_EQ(hostState(), static_cast<uint32_t>(ASG_HOST_STATE_NEED_NOTIFY));
+    send(2);
+    ping();
+    EXPECT_TRUE(waitUntil([this] { return mReceived == 2; }));
+}
+
+TEST_F(AsgWakeupTest, PingNextToTheLastLookAtTheRingsIsNotLost) {
+    using Clock = std::chrono::steady_clock;
+    std::minstd_rand random(1);
+    const auto spinUpTo = [&](uint32_t us) {
+        const auto end = Clock::now() + std::chrono::nanoseconds(random() % (us * 1000));
+        while (Clock::now() < end) {
+        }
+    };
+    for (const uint32_t awakeSpinUs : {1u, kAsgAwakeSpinUsDefault}) {
+        start(awakeSpinUs);
+        uint32_t number = 0;
+        for (const auto end = Clock::now() + std::chrono::seconds(1); Clock::now() < end;) {
+            // Around the moment when the reader gives up and goes to sleep.
+            spinUpTo(2 * awakeSpinUs + 10);
+            send(++number);
+            // The guest's rule. Its pings take a moment to get here.
+            if (hostState() != ASG_HOST_STATE_CAN_CONSUME &&
+                hostState() != ASG_HOST_STATE_RENDERING) {
+                spinUpTo(5);
+                ping();
+            }
+            if (hostState() != ASG_HOST_STATE_RENDERING) ping();
+
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (mReceived != number) {
+                ASSERT_LT(Clock::now(), deadline) << "number " << number << " never arrived";
+            }
+        }
+        stop();
+    }
+}
+
+TEST_F(AsgWakeupTest, SnapshotWithAPingInTheQueue) {
+    start(kAsgAwakeSpinUsDefault);
+    sendAndPingTwice(1);
+    EXPECT_TRUE(mContext->preSave());
+    update([this] { mHeld = false; });
+    EXPECT_TRUE(mContext->waitForPreSave());
+    EXPECT_TRUE(mContext->postSave());
+    send(2);
+    ping();
+    EXPECT_TRUE(waitUntil([this] { return mReceived == 2; }));
+}
+
+TEST_F(AsgWakeupTest, ForgettingAPingKeepsTheOtherRequests) {
+    ConsumerCallbacks callbacks;
+    createContext(ConsumerInterface{
+        .create = [&](const AsgConsumerCreateInfo& info, Stream*) -> ConsumerHandle {
+            callbacks = info.callbacks;
+            return this;
+        },
+        .destroy = [&](ConsumerHandle) {
+            callbacks.forgetWakeup();
+            EXPECT_EQ(callbacks.onUnavailableRead(), AsgOnUnavailableReadStatus::kExit);
+        },
+        .preSave = [](ConsumerHandle) {},
+        .postSave = [](ConsumerHandle) {},
+    });
+    ping();
+    EXPECT_TRUE(mContext->preSave());
+    callbacks.forgetWakeup();
+    EXPECT_EQ(callbacks.onUnavailableRead(), AsgOnUnavailableReadStatus::kPauseForSnapshot);
+    ping();
+    EXPECT_TRUE(mContext->postSave());
+    callbacks.forgetWakeup();
+    EXPECT_EQ(callbacks.onUnavailableRead(), AsgOnUnavailableReadStatus::kResumeAfterSnapshot);
+    callbacks.forgetWakeup();
+    ping();
+    EXPECT_EQ(callbacks.onUnavailableRead(), AsgOnUnavailableReadStatus::kContinue);
+    ping();
+    mContext.reset();
+}
 
 void WriteSyntheticRingStreamSnapshot(MemStream* stream, uint32_t ioBufSize, uint32_t ioFree,
                                       bool haveBuf, const std::vector<char>& writeBuf,

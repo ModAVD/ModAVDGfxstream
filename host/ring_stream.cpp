@@ -452,6 +452,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
             ++mUnavailableReadCount;
             if (mAwakeSpinUs || mUnavailableReadCount >= kMaxUnavailableReads) {
                 if (mAwakeSpinUs) {
+                    // The guest can ping twice for one wake-up. What a ping up to here
+                    // announced is read by now or found by the recheck below, and the ping
+                    // would only end the wait at once for another spin.
+                    if (mCallbacks.forgetWakeup) mCallbacks.forgetWakeup();
                     if (!host::asgMayBlockAfterPublishing(
                             &mContext.to_host->state, ASG_HOST_STATE_NEED_NOTIFY, [&] {
                                 return ring_buffer_available_read(mContext.to_host, nullptr) ||
