@@ -15,6 +15,7 @@
 #pragma once
 #include "explicit_render_input_export_vk.h"
 #include "gfxstream/host/explicit_render_present_observer.h"
+#include "host-depth-capture.h"
 
 #include <vulkan/vulkan.h>
 
@@ -285,6 +286,12 @@ struct DeviceInfo {
     std::shared_ptr<RenderInputExportSession> renderInputSession;
     std::shared_ptr<RenderInputSourcePin> renderInputPin;
     std::unique_ptr<RenderInputCopy> renderInputCopy;
+    std::unique_ptr<HostDepthScratchDevice> depthScratch;
+    uint64_t deviceLuid = 0;
+    bool depthWin32InteropCapable = false;
+    VkPhysicalDeviceMemoryProperties memProps{};
+    PFN_vkGetMemoryWin32HandleKHR getMemoryWin32Handle = nullptr;
+    PFN_vkGetSemaphoreWin32HandleKHR getSemaphoreWin32Handle = nullptr;
 #endif
     QaGraphicsMetadata qaMetadata;
     modavd::qa::QaWireFrame qaWireFrame;
@@ -506,6 +513,8 @@ struct ImageInfo {
     }
     // From VkExternalMemoryImageCreateInfo; imageCreateInfoShallow drops pNext.
     VkExternalMemoryHandleTypeFlags externalHandleTypes = 0;
+    bool depthCaptureCandidate = false;
+    VkImageView depthCaptureView = VK_NULL_HANDLE;
 #ifdef __ANDROID__
     // Set when a driver defers an AHB-external image's layout to vkBindImageMemory and reports
     // size=0 or memoryTypeBits=0 until then. Populated from VkEmulation's deferred-layout cache
@@ -523,6 +532,7 @@ struct ImageInfo {
 struct ImageViewInfo {
     VkDevice device;
     VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
     bool needEmulatedAlpha = false;
     Boxed<VkImageView> boxed;
 
@@ -807,12 +817,15 @@ struct PipelineLayoutInfo {
 struct PipelineInfo {
     VkDevice device;
     Boxed<VkPipeline> boxed;
+    HostDepthPipelineState depthState;
 };
 
 struct RenderPassInfo {
     VkDevice device;
     Boxed<VkRenderPass> boxed;
     std::vector<VkImageLayout> attachmentFinalLayouts;
+    std::vector<HostDepthAttachmentMeta> depthAttachments;
+    std::vector<HostDepthSubpassMeta> depthSubpasses;
 };
 
 struct FramebufferInfo {
@@ -820,6 +833,10 @@ struct FramebufferInfo {
     Boxed<VkFramebuffer> boxed;
     std::vector<HandleType> attachedColorBuffers;
     std::vector<VkImage> attachedImages;
+    std::vector<VkImageView> attachedImageViews;
+    std::vector<VkFormat> attachedFormats;
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 typedef std::function<void()> PreprocessFunc;
@@ -852,6 +869,14 @@ struct CommandBufferInfo {
     std::unordered_set<VkEvent> eventsSet;
     std::unordered_set<VkEvent> eventsReset;
 
+    VkCommandBufferLevel cmdLevel = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    VkPipeline boundGraphicsPipeline = VK_NULL_HANDLE;
+    std::optional<VkBool32> dynamicDepthTest;
+    std::optional<VkBool32> dynamicDepthWrite;
+    std::optional<VkCompareOp> dynamicDepthCompareOp;
+    HostActiveDepthPass activeDepthPass;
+    std::vector<depth_classifier::DepthPassCandidate> depthPassCandidates;
+
     void reset() {
         subCmds.clear();
         computePipeline = VK_NULL_HANDLE;
@@ -867,6 +892,12 @@ struct CommandBufferInfo {
         cbExternalLayouts.clear();
         imageLayouts.clear();
         shadowLinearImageLayouts.clear();
+        boundGraphicsPipeline = VK_NULL_HANDLE;
+        dynamicDepthTest.reset();
+        dynamicDepthWrite.reset();
+        dynamicDepthCompareOp.reset();
+        activeDepthPass = {};
+        depthPassCandidates.clear();
     }
 };
 

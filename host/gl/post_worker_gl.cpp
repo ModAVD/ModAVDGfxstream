@@ -18,6 +18,7 @@
 #include "display_gl.h"
 #include "display_surface_gl.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 #include "gfxstream/host/display_operations.h"
 #include "gfxstream/host/global_state.h"
 #include "gfxstream/host/renderer_operations.h"
@@ -205,7 +206,32 @@ std::shared_future<void> PostWorkerGl::postImpl(
 
         post.layers.push_back(postWithOverlay(cb, colorTransform));
     }
-    return m_displayGl->post(post);
+    auto future = m_displayGl->post(post);
+    if (cb && capture_v4_bridge::isTransportActive()) {
+        const uint32_t w = cb->getWidth();
+        const uint32_t h = cb->getHeight();
+        if (w >= 320 && h >= 180) {
+            static std::atomic<uint64_t> sGlPostSerial{1};
+            const uint64_t serial = sGlPostSerial.fetch_add(1, std::memory_order_relaxed);
+            std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+            cb->readToBytes(0, 0, static_cast<int>(w), static_cast<int>(h),
+                            GfxstreamFormat::R8G8B8A8_UNORM, pixels.data(), pixels.size());
+            capture_v4_bridge::PresentColorRequest req{};
+            req.cbHandle = cb->getHndl();
+            req.width = w;
+            req.height = h;
+            req.zRotDeg = static_cast<uint32_t>((m_globalState->getZrot() % 360 + 360) % 360);
+            req.isGlSource = true;
+            req.glBgraOrder = false;
+            req.glPixels = pixels.data();
+            req.glPixelsBytes = pixels.size();
+            req.postSerial = serial;
+            req.anbImageGeneration = req.cbHandle;
+            req.anbContentGeneration = serial;
+            capture_v4_bridge::notifyPresentColorBuffer(req);
+        }
+    }
+    return future;
 }
 
 DisplayGl::PostLayer PostWorkerGl::postWithOverlay(

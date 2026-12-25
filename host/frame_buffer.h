@@ -618,6 +618,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     void setExplicitRenderPresentObserver(std::shared_ptr<ExplicitRenderPresentObserver>);
     std::shared_ptr<ExplicitRenderPresentObserver> explicitRenderPresentObserver() const;
 
+    void notifyCaptureV4Scanout(HandleType colorBufferHandle);
+
 
    private:
     FrameBuffer() = default;

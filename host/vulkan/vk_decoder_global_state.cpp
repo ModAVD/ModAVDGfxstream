@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vk_decoder_global_state.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 #include "gfxstream/host/explicit_render_input_wire.h"
 #include "explicit_render_input_export_vk.h"
+#include "host-depth-capture.h"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -3140,9 +3142,15 @@ class VkDecoderGlobalState::Impl {
         // Host-only interoperability capability is not renderer authorization.
         // Actual app/owner/device admission occurs at explicit submit.
         bool productionInterop=false;
-        if (!qaProtectedRequested && !snapshotsEnabled() &&
-            m_vkEmulation && m_vkEmulation->getGlobalState() &&
-            m_vkEmulation->getGlobalState()->explicitRenderPresentObserver()) {
+        bool depthWin32Interop=false;
+        uint64_t depthDeviceLuid=0;
+        VkPhysicalDeviceTimelineSemaphoreFeatures depthTimelineStorage = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+            .timelineSemaphore = VK_TRUE,
+        };
+        VkPhysicalDeviceVulkan12Features depthVk12Storage{};
+        std::vector<VkBaseOutStructure> depthPnextScratch;
+        if (!qaProtectedRequested && !snapshotsEnabled()) {
             VkPhysicalDeviceProperties props{};
             vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
             auto hasExtension=[](const auto& extensions,const char* name) {
@@ -3151,8 +3159,7 @@ class VkDecoderGlobalState::Impl {
                 });
             };
             uint32_t count=0;
-            if(props.vendorID==0x10de&&props.apiVersion>=VK_API_VERSION_1_2&&
-               vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,nullptr)==VK_SUCCESS) {
+            if(vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,nullptr)==VK_SUCCESS) {
                 std::vector<VkExtensionProperties> properties(count);
                 if(vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,properties.data())==VK_SUCCESS&&
                    hasExtension(properties,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)&&
@@ -3161,7 +3168,56 @@ class VkDecoderGlobalState::Impl {
                         if(std::none_of(updatedDeviceExtensions.begin(),updatedDeviceExtensions.end(),
                               [ext](const char* x){return std::strcmp(x,ext)==0;}))
                             updatedDeviceExtensions.push_back(ext);
-                    productionInterop=true;
+                    if (props.apiVersion < VK_API_VERSION_1_2 &&
+                        hasExtension(properties, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) &&
+                        std::none_of(updatedDeviceExtensions.begin(), updatedDeviceExtensions.end(),
+                                     [](const char* x) {
+                                         return std::strcmp(x, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0;
+                                     })) {
+                        updatedDeviceExtensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+                    }
+                    if (auto* vk12 = const_cast<VkPhysicalDeviceVulkan12Features*>(
+                            vk_find_struct<VkPhysicalDeviceVulkan12Features>(&createInfoFiltered))) {
+                        vk12->timelineSemaphore = VK_TRUE;
+                        depthWin32Interop = true;
+                    } else if (auto* ts = const_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(
+                                   vk_find_struct<VkPhysicalDeviceTimelineSemaphoreFeatures>(
+                                       &createInfoFiltered))) {
+                        ts->timelineSemaphore = VK_TRUE;
+                        depthWin32Interop = true;
+                    } else if (props.apiVersion >= VK_API_VERSION_1_2 ||
+                               hasExtension(properties, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+                        depthTimelineStorage.pNext =
+                            const_cast<void*>(createInfoFiltered.pNext);
+                        createInfoFiltered.pNext = &depthTimelineStorage;
+                        depthWin32Interop = true;
+                    }
+                    if (depthWin32Interop && vk->vkGetPhysicalDeviceProperties2) {
+                        VkPhysicalDeviceIDProperties idProps{
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                        VkPhysicalDeviceProperties2 props2{
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                        props2.pNext = &idProps;
+                        vk->vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+                        if (idProps.deviceLUIDValid) {
+                            std::memcpy(&depthDeviceLuid, idProps.deviceLUID, sizeof(depthDeviceLuid));
+                        }
+                    } else if (depthWin32Interop && vk->vkGetPhysicalDeviceProperties2KHR) {
+                        VkPhysicalDeviceIDProperties idProps{
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+                        VkPhysicalDeviceProperties2 props2{
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                        props2.pNext = &idProps;
+                        vk->vkGetPhysicalDeviceProperties2KHR(physicalDevice, &props2);
+                        if (idProps.deviceLUIDValid) {
+                            std::memcpy(&depthDeviceLuid, idProps.deviceLUID, sizeof(depthDeviceLuid));
+                        }
+                    }
+                    if (props.vendorID == 0x10de && props.apiVersion >= VK_API_VERSION_1_2 &&
+                        m_vkEmulation && m_vkEmulation->getGlobalState() &&
+                        m_vkEmulation->getGlobalState()->explicitRenderPresentObserver()) {
+                        productionInterop = true;
+                    }
                 }
             }
         }
@@ -3279,6 +3335,26 @@ class VkDecoderGlobalState::Impl {
 
         VulkanDispatch* dispatch = dispatch_VkDevice(boxedDevice);
         init_vulkan_dispatch_from_device(vk, *pDevice, dispatch);
+#ifdef _WIN32
+        deviceInfo.deviceLuid = depthDeviceLuid;
+        deviceInfo.depthWin32InteropCapable = depthWin32Interop && (depthDeviceLuid != 0);
+        if (deviceInfo.depthWin32InteropCapable) {
+            deviceInfo.memProps = physicalDeviceInfo.memoryPropertiesHelper->getHostMemoryProperties();
+            deviceInfo.getMemoryWin32Handle = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
+                vk->vkGetDeviceProcAddr(*pDevice, "vkGetMemoryWin32HandleKHR"));
+            deviceInfo.getSemaphoreWin32Handle = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(
+                vk->vkGetDeviceProcAddr(*pDevice, "vkGetSemaphoreWin32HandleKHR"));
+            if (deviceInfo.getMemoryWin32Handle && deviceInfo.getSemaphoreWin32Handle) {
+                deviceInfo.depthScratch = std::make_unique<HostDepthScratchDevice>();
+                deviceInfo.depthScratch->configure(dispatch, physicalDevice, *pDevice,
+                                                   depthDeviceLuid, true, deviceInfo.memProps,
+                                                   deviceInfo.getMemoryWin32Handle,
+                                                   deviceInfo.getSemaphoreWin32Handle);
+            } else {
+                deviceInfo.depthWin32InteropCapable = false;
+            }
+        }
+#endif
         deviceInfo.decompPipelines =
             std::make_unique<GpuDecompressionPipelineManager>(dispatch, *pDevice);
 
@@ -4029,6 +4105,9 @@ class VkDecoderGlobalState::Impl {
             fenceInfos.erase(fence);
         }
         deviceInfo.externalFencePool.reset();
+#ifdef _WIN32
+        deviceInfo.depthScratch.reset();
+#endif
 
         // Run the underlying API call.
         {
@@ -4317,6 +4396,22 @@ class VkDecoderGlobalState::Impl {
         const VkNativeBufferANDROID* nativeBufferANDROID =
             vk_find_struct<VkNativeBufferANDROID>(pCreateInfo);
 
+        bool trackedDepthCandidate = false;
+        VkImageCreateInfo depthCreateInfo;
+#ifdef _WIN32
+        if (deviceInfo->depthWin32InteropCapable && !nativeBufferANDROID && !needDecompression &&
+            depth_classifier::isDepthFormat(pCreateInfo->format) &&
+            pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->extent.width >= 320 &&
+            pCreateInfo->extent.height >= 180 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT) {
+            depthCreateInfo = *pCreateInfo;
+            trackedDepthCandidate =
+                depth_classifier::prepareTrackedDepthImageCreateInfo(depthCreateInfo);
+            if (trackedDepthCandidate) {
+                pCreateInfo = &depthCreateInfo;
+            }
+        }
+#endif
+
         // Enable transfer source and destination usage flags for snapshotting when
         // supported by the driver. It is required for some implementations that don't
         // enable these flags by default.
@@ -4394,6 +4489,7 @@ class VkDecoderGlobalState::Impl {
         imageInfo.preSnapshotUsage = preSnapshotUsage;
         imageInfo.layout = pCreateInfo->initialLayout;
         imageInfo.anbInfo = std::move(anbInfo);
+        imageInfo.depthCaptureCandidate = trackedDepthCandidate;
         if (const auto* extMemCreateInfo =
                 vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo)) {
             imageInfo.externalHandleTypes = extMemCreateInfo->handleTypes;
@@ -4476,6 +4572,10 @@ class VkDecoderGlobalState::Impl {
 
     void destroyImageWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                        VkImage image, ImageInfo& imageInfo) {
+        if (imageInfo.depthCaptureView != VK_NULL_HANDLE) {
+            deviceDispatch->vkDestroyImageView(device, imageInfo.depthCaptureView, nullptr);
+            imageInfo.depthCaptureView = VK_NULL_HANDLE;
+        }
         if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo.memoryState)) {
             if (shadowed->linearImage != VK_NULL_HANDLE) {
                 deviceDispatch->vkDestroyImage(device, shadowed->linearImage, nullptr);
@@ -5152,6 +5252,7 @@ class VkDecoderGlobalState::Impl {
         auto& imageViewInfo = mImageViewInfo[*pView];
         imageViewInfo.device = device;
         imageViewInfo.image = originalImage;
+        imageViewInfo.format = pCreateInfo->format;
         imageViewInfo.needEmulatedAlpha = needEmulatedAlpha;
         imageViewInfo.boundColorBuffer = imageInfo->boundColorBuffer;
         if (imageViewInfo.boundColorBuffer) {
@@ -7074,6 +7175,33 @@ class VkDecoderGlobalState::Impl {
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineInfo, pPipelines[i]);
             auto& pipelineInfo = mPipelineInfo[pPipelines[i]];
             pipelineInfo.device = device;
+
+            const auto& ci = pCreateInfos[i];
+            if (ci.pDynamicState && ci.pDynamicState->pDynamicStates) {
+                for (uint32_t d = 0; d < ci.pDynamicState->dynamicStateCount; ++d) {
+                    const VkDynamicState st = ci.pDynamicState->pDynamicStates[d];
+                    if (st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE ||
+                        st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT) {
+                        pipelineInfo.depthState.depthTestDynamic = true;
+                    } else if (st == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE ||
+                               st == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT) {
+                        pipelineInfo.depthState.depthWriteDynamic = true;
+                    } else if (st == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP ||
+                               st == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT) {
+                        pipelineInfo.depthState.depthCompareDynamic = true;
+                    }
+                }
+            }
+            if (ci.pDepthStencilState) {
+                pipelineInfo.depthState.valid = true;
+                pipelineInfo.depthState.depthTestEnable = ci.pDepthStencilState->depthTestEnable;
+                pipelineInfo.depthState.depthWriteEnable = ci.pDepthStencilState->depthWriteEnable;
+                pipelineInfo.depthState.depthCompareOp = ci.pDepthStencilState->depthCompareOp;
+            } else if (pipelineInfo.depthState.depthTestDynamic &&
+                       pipelineInfo.depthState.depthWriteDynamic &&
+                       pipelineInfo.depthState.depthCompareDynamic) {
+                pipelineInfo.depthState.valid = true;
+            }
 
             pipelineInfo.boxed = new_boxed_non_dispatchable_VkPipeline(pPipelines[i]);
             pPipelines[i] = pipelineInfo.boxed.value();
@@ -9252,6 +9380,34 @@ class VkDecoderGlobalState::Impl {
     VkResult allocateMemory(VkDevice device, VulkanDispatch* vk,
                             const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory) {
         // Stage 1: Gather per-call device and imported resource inputs.
+        VkMemoryAllocateInfo localAllocInfo = *pAllocateInfo;
+#ifdef _WIN32
+        if (const auto* dedInfo = vk_find_struct<VkMemoryDedicatedAllocateInfo>(pAllocateInfo);
+            dedInfo && dedInfo->image != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* imgInfo = gfxstream::base::find(mImageInfo, dedInfo->image);
+            auto* dInfo = gfxstream::base::find(mDeviceInfo, device);
+            auto* pInfo = dInfo ? gfxstream::base::find(mPhysdevInfo, dInfo->physicalDevice) : nullptr;
+            if (imgInfo && imgInfo->depthCaptureCandidate && pInfo && pInfo->memoryPropertiesHelper) {
+                const auto& guestProps = pInfo->memoryPropertiesHelper->getGuestMemoryProperties();
+                if (localAllocInfo.memoryTypeIndex < guestProps.memoryTypeCount &&
+                    (guestProps.memoryTypes[localAllocInfo.memoryTypeIndex].propertyFlags &
+                     VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) {
+                    for (uint32_t ti = 0; ti < guestProps.memoryTypeCount; ++ti) {
+                        const VkMemoryPropertyFlags f = depth_classifier::sanitizeDepthMemoryPropertyFlags(
+                            guestProps.memoryTypes[ti].propertyFlags);
+                        if ((guestProps.memoryTypes[ti].propertyFlags &
+                             VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0 &&
+                            (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                            localAllocInfo.memoryTypeIndex = ti;
+                            pAllocateInfo = &localAllocInfo;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+#endif
         VkMemoryAllocationInputs allocInputs = {
             .pAllocateInfo = pAllocateInfo,
         };
@@ -10113,6 +10269,7 @@ class VkDecoderGlobalState::Impl {
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mCommandBufferInfo, pCommandBuffers[i]);
             mCommandBufferInfo[pCommandBuffers[i]] = CommandBufferInfo();
             mCommandBufferInfo[pCommandBuffers[i]].device = device;
+            mCommandBufferInfo[pCommandBuffers[i]].cmdLevel = pAllocateInfo->level;
             mCommandBufferInfo[pCommandBuffers[i]].debugUtilsHelper = deviceInfo->debugUtilsHelper;
             mCommandBufferInfo[pCommandBuffers[i]].cmdPool = pAllocateInfo->commandPool;
             auto boxed = new_boxed_VkCommandBuffer(pCommandBuffers[i], vk);
@@ -10478,6 +10635,14 @@ class VkDecoderGlobalState::Impl {
             AstcBc3Stats::get().maybeLog(GpuDecompressionPipelineManager::astcBc3Mode());
         }
 
+        if (submitCount > 0 && pSubmits) {
+        }
+#ifdef _WIN32
+        VkSemaphore depthSignalSem = VK_NULL_HANDLE;
+        capture_v4_bridge::DepthScratchSnapshot depthPendingSnap{};
+        bool hasDepthCandidate = false;
+        bool depthSubmittedOk = false;
+#endif
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;
         VkDevice device = VK_NULL_HANDLE;
@@ -10569,6 +10734,72 @@ class VkDecoderGlobalState::Impl {
 
             deviceOpTracker = deviceInfo->deviceOpTracker;
 
+#ifdef _WIN32
+            if (!sharedQueue && deviceInfo->depthScratch && deviceInfo->depthScratch->enabled() &&
+                capture_v4_bridge::isTransportActive()) {
+                std::vector<depth_classifier::DepthPassCandidate> submittedCands;
+                for (uint32_t i = 0; i < submitCount; i++) {
+                    for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+                        VkCommandBuffer cb = getCommandBuffer(pSubmits[i], j);
+                        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cb);
+                        if (cbi && !cbi->depthPassCandidates.empty()) {
+                            for (const auto& c : cbi->depthPassCandidates) {
+                                if (c.scratchRecorded) submittedCands.push_back(c);
+                            }
+                        }
+                    }
+                }
+                if (!submittedCands.empty()) {
+                    uint32_t dispW = 0, dispH = 0, zRot = 0;
+                    if (auto* gs = m_vkEmulation ? m_vkEmulation->getGlobalState() : nullptr) {
+                        const int ww = gs->windowWidth();
+                        const int wh = gs->windowHeight();
+                        if (ww > 0 && wh > 0) {
+                            dispW = static_cast<uint32_t>(ww);
+                            dispH = static_cast<uint32_t>(wh);
+                        }
+                        zRot = static_cast<uint32_t>((gs->getZrot() % 360 + 360) % 360);
+                    }
+                    depth_classifier::DepthPassSelectionResult selRes{};
+                    const int bestIdx = depth_classifier::selectPrimaryDepthCandidate(
+                        submittedCands.data(), submittedCands.size(), dispW, dispH, zRot, &selRes);
+                    if (bestIdx >= 0 && selRes.accepted) {
+                        const auto& best = submittedCands[static_cast<size_t>(bestIdx)];
+                        auto* ds = deviceInfo->depthScratch.get();
+                        if (ds->semaphore() != VK_NULL_HANDLE &&
+                            ds->sharedSemaphoreHandle() != nullptr &&
+                            ds->sharedImageHandle(best.scratchSlot) != nullptr) {
+                            depthSignalSem = ds->semaphore();
+                            depthPendingSnap.luid = ds->luid();
+                            depthPendingSnap.scratchEpoch = ds->scratchEpoch();
+                            depthPendingSnap.scratchSlot = best.scratchSlot & 1u;
+                            depthPendingSnap.width = best.width;
+                            depthPendingSnap.height = best.height;
+                            depthPendingSnap.depthWriteDraws = best.depthWriteDraws;
+                            depthPendingSnap.depthConvention = uint32_t(selRes.convention);
+                            depthPendingSnap.depthClearObserved = selRes.depthClearObserved;
+                            depthPendingSnap.timelineValue = ds->nextTimelineValue();
+                            depthPendingSnap.deviceGeneration = deviceInfo->boxed.toRaw();
+                            depthPendingSnap.queueGeneration = queueInfo->boxed.toRaw();
+                            depthPendingSnap.submitSerial =
+                                mDepthSubmitSerial.fetch_add(1, std::memory_order_relaxed);
+                            depthPendingSnap.commandBufferGeneration =
+                                best.commandBufferGeneration;
+                            depthPendingSnap.recordingGeneration = best.recordingGeneration;
+                            depthPendingSnap.depthImageGeneration = best.depthImageGeneration;
+                            depthPendingSnap.sharedImageHandles[0] =
+                                reinterpret_cast<uintptr_t>(ds->sharedImageHandle(0));
+                            depthPendingSnap.sharedImageHandles[1] =
+                                reinterpret_cast<uintptr_t>(ds->sharedImageHandle(1));
+                            depthPendingSnap.sharedSemaphoreHandle =
+                                reinterpret_cast<uintptr_t>(ds->sharedSemaphoreHandle());
+                            hasDepthCandidate = true;
+                        }
+                    }
+                }
+            }
+#endif
+
             if (mRenderDocWithMultipleVkInstances && m_vkEmulation->supportsFrameBoundary()) {
                 // Check if this is a frame boundary submission, only the first submit call
                 // will be searched to initiate the frame delimiter on renderdoc capture
@@ -10645,6 +10876,21 @@ class VkDecoderGlobalState::Impl {
                     builder.OnQueueSubmissionAborted(usedFence);
                     return result;
                 }
+#ifdef _WIN32
+                if (hasDepthCandidate && depthSignalSem != VK_NULL_HANDLE) {
+                    VkTimelineSemaphoreSubmitInfo tsSig{
+                        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+                    tsSig.signalSemaphoreValueCount = 1;
+                    tsSig.pSignalSemaphoreValues = &depthPendingSnap.timelineValue;
+                    VkSubmitInfo sigSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    sigSubmit.pNext = &tsSig;
+                    sigSubmit.signalSemaphoreCount = 1;
+                    sigSubmit.pSignalSemaphores = &depthSignalSem;
+                    if (vk->vkQueueSubmit(queue, 1, &sigSubmit, VK_NULL_HANDLE) == VK_SUCCESS) {
+                        depthSubmittedOk = true;
+                    }
+                }
+#endif
             } else {
                 // Special handling of submissions where the signalling will be done later.
                 // (E.g. dEQP-VK.synchronization2.timeline_semaphore.wait_before_signal.*)
@@ -10687,6 +10933,12 @@ class VkDecoderGlobalState::Impl {
         }
 
         DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
+#ifdef _WIN32
+        if (depthSubmittedOk) {
+            depthPendingSnap.steadyTimestampNs = capture_v4_bridge::currentSteadyNs();
+            capture_v4_bridge::publishDepthScratchSnapshot(depthPendingSnap);
+        }
+#endif
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
@@ -11375,6 +11627,12 @@ class VkDecoderGlobalState::Impl {
             if (cmdBufferInfo) {
                 cmdBufferInfo->computePipeline = pipeline;
             }
+        } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+            if (cmdBufferInfo) {
+                cmdBufferInfo->boundGraphicsPipeline = pipeline;
+            }
         }
     }
 
@@ -11446,7 +11704,20 @@ class VkDecoderGlobalState::Impl {
         std::vector<std::vector<VkAttachmentReference>> colorAttachments;
         std::vector<std::vector<VkAttachmentReference>> resolveAttachments;
 
-        if (needReformat || m_vkEmulation->needsImageLayoutAdjustment()) {
+        bool hasDepthStoreOverride = false;
+#ifdef _WIN32
+        if (deviceInfo->depthWin32InteropCapable && pCreateInfo->pAttachments) {
+            for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+                if (depth_classifier::isDepthFormat(pCreateInfo->pAttachments[i].format) &&
+                    pCreateInfo->pAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+                    hasDepthStoreOverride = true;
+                    break;
+                }
+            }
+        }
+#endif
+
+        if (needReformat || m_vkEmulation->needsImageLayoutAdjustment() || hasDepthStoreOverride) {
             createInfo = *pCreateInfo;
             attachments.assign(pCreateInfo->pAttachments,
                                pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
@@ -11455,6 +11726,12 @@ class VkDecoderGlobalState::Impl {
                     attachment.format =
                         CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
                 }
+#ifdef _WIN32
+                if (deviceInfo->depthWin32InteropCapable &&
+                    depth_classifier::isDepthFormat(attachment.format)) {
+                    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
+#endif
                 attachment.initialLayout =
                     m_vkEmulation->adjustImageLayout(attachment.initialLayout);
                 attachment.finalLayout = m_vkEmulation->adjustImageLayout(attachment.finalLayout);
@@ -11520,9 +11797,32 @@ class VkDecoderGlobalState::Impl {
         renderPassInfo.device = device;
         if (pCreateInfo->pAttachments) {
             renderPassInfo.attachmentFinalLayouts.reserve(pCreateInfo->attachmentCount);
+            renderPassInfo.depthAttachments.reserve(pCreateInfo->attachmentCount);
             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
-                renderPassInfo.attachmentFinalLayouts.push_back(
-                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].finalLayout));
+                const VkImageLayout adjFinal =
+                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].finalLayout);
+                renderPassInfo.attachmentFinalLayouts.push_back(adjFinal);
+                renderPassInfo.depthAttachments.push_back({
+                    pCreateInfo->pAttachments[i].format,
+                    pCreateInfo->pAttachments[i].samples,
+                    pCreateInfo->pAttachments[i].loadOp,
+                    pCreateInfo->pAttachments[i].storeOp,
+                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].initialLayout),
+                    adjFinal,
+                });
+            }
+        }
+        if (pCreateInfo->pSubpasses) {
+            renderPassInfo.depthSubpasses.reserve(pCreateInfo->subpassCount);
+            for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+                const auto& sp = pCreateInfo->pSubpasses[i];
+                HostDepthSubpassMeta sm{};
+                if (sp.pDepthStencilAttachment) {
+                    sm.depthAttachment = sp.pDepthStencilAttachment->attachment;
+                    sm.depthLayout =
+                        m_vkEmulation->adjustImageLayout(sp.pDepthStencilAttachment->layout);
+                }
+                renderPassInfo.depthSubpasses.push_back(sm);
             }
         }
 
@@ -11547,54 +11847,77 @@ class VkDecoderGlobalState::Impl {
         std::vector<std::vector<VkAttachmentReference2>> colorAttachments;
         std::vector<std::vector<VkAttachmentReference2>> resolveAttachments;
 
-        if (m_vkEmulation->needsImageLayoutAdjustment()) {
+        bool hasDepthStoreOverride2 = false;
+#ifdef _WIN32
+        if (pCreateInfo->pAttachments) {
+            auto* dInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (dInfo && dInfo->depthWin32InteropCapable) {
+                for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+                    if (depth_classifier::isDepthFormat(pCreateInfo->pAttachments[i].format) &&
+                        pCreateInfo->pAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+                        hasDepthStoreOverride2 = true;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+
+        if (m_vkEmulation->needsImageLayoutAdjustment() || hasDepthStoreOverride2) {
             createInfo = *pCreateInfo;
             attachments.assign(pCreateInfo->pAttachments,
                                pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
             for (auto& attachment : attachments) {
+#ifdef _WIN32
+                if (hasDepthStoreOverride2 && depth_classifier::isDepthFormat(attachment.format)) {
+                    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
+#endif
                 attachment.initialLayout =
                     m_vkEmulation->adjustImageLayout(attachment.initialLayout);
                 attachment.finalLayout = m_vkEmulation->adjustImageLayout(attachment.finalLayout);
             }
             createInfo.pAttachments = attachments.data();
 
-            subpasses.assign(pCreateInfo->pSubpasses,
-                             pCreateInfo->pSubpasses + pCreateInfo->subpassCount);
-            inputAttachments.resize(subpasses.size());
-            colorAttachments.resize(subpasses.size());
-            resolveAttachments.resize(subpasses.size());
+            if (m_vkEmulation->needsImageLayoutAdjustment()) {
+                subpasses.assign(pCreateInfo->pSubpasses,
+                                 pCreateInfo->pSubpasses + pCreateInfo->subpassCount);
+                inputAttachments.resize(subpasses.size());
+                colorAttachments.resize(subpasses.size());
+                resolveAttachments.resize(subpasses.size());
 
-            for (uint32_t i = 0; i < createInfo.subpassCount; i++) {
-                auto& subpass = subpasses[i];
-                if (subpass.pInputAttachments) {
-                    inputAttachments[i].assign(
-                        subpass.pInputAttachments,
-                        subpass.pInputAttachments + subpass.inputAttachmentCount);
-                    for (auto& ref : inputAttachments[i]) {
-                        ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                for (uint32_t i = 0; i < createInfo.subpassCount; i++) {
+                    auto& subpass = subpasses[i];
+                    if (subpass.pInputAttachments) {
+                        inputAttachments[i].assign(
+                            subpass.pInputAttachments,
+                            subpass.pInputAttachments + subpass.inputAttachmentCount);
+                        for (auto& ref : inputAttachments[i]) {
+                            ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                        }
+                        subpass.pInputAttachments = inputAttachments[i].data();
                     }
-                    subpass.pInputAttachments = inputAttachments[i].data();
-                }
-                if (subpass.pColorAttachments) {
-                    colorAttachments[i].assign(
-                        subpass.pColorAttachments,
-                        subpass.pColorAttachments + subpass.colorAttachmentCount);
-                    for (auto& ref : colorAttachments[i]) {
-                        ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                    if (subpass.pColorAttachments) {
+                        colorAttachments[i].assign(
+                            subpass.pColorAttachments,
+                            subpass.pColorAttachments + subpass.colorAttachmentCount);
+                        for (auto& ref : colorAttachments[i]) {
+                            ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                        }
+                        subpass.pColorAttachments = colorAttachments[i].data();
                     }
-                    subpass.pColorAttachments = colorAttachments[i].data();
-                }
-                if (subpass.pResolveAttachments) {
-                    resolveAttachments[i].assign(
-                        subpass.pResolveAttachments,
-                        subpass.pResolveAttachments + subpass.colorAttachmentCount);
-                    for (auto& ref : resolveAttachments[i]) {
-                        ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                    if (subpass.pResolveAttachments) {
+                        resolveAttachments[i].assign(
+                            subpass.pResolveAttachments,
+                            subpass.pResolveAttachments + subpass.colorAttachmentCount);
+                        for (auto& ref : resolveAttachments[i]) {
+                            ref.layout = m_vkEmulation->adjustImageLayout(ref.layout);
+                        }
+                        subpass.pResolveAttachments = resolveAttachments[i].data();
                     }
-                    subpass.pResolveAttachments = resolveAttachments[i].data();
                 }
+                createInfo.pSubpasses = subpasses.data();
             }
-            createInfo.pSubpasses = subpasses.data();
             pCreateInfo = &createInfo;
         }
 
@@ -11615,9 +11938,32 @@ class VkDecoderGlobalState::Impl {
         renderPassInfo.device = device;
         if (pCreateInfo->pAttachments) {
             renderPassInfo.attachmentFinalLayouts.reserve(pCreateInfo->attachmentCount);
+            renderPassInfo.depthAttachments.reserve(pCreateInfo->attachmentCount);
             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
-                renderPassInfo.attachmentFinalLayouts.push_back(
-                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].finalLayout));
+                const VkImageLayout adjFinal =
+                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].finalLayout);
+                renderPassInfo.attachmentFinalLayouts.push_back(adjFinal);
+                renderPassInfo.depthAttachments.push_back({
+                    pCreateInfo->pAttachments[i].format,
+                    pCreateInfo->pAttachments[i].samples,
+                    pCreateInfo->pAttachments[i].loadOp,
+                    pCreateInfo->pAttachments[i].storeOp,
+                    m_vkEmulation->adjustImageLayout(pCreateInfo->pAttachments[i].initialLayout),
+                    adjFinal,
+                });
+            }
+        }
+        if (pCreateInfo->pSubpasses) {
+            renderPassInfo.depthSubpasses.reserve(pCreateInfo->subpassCount);
+            for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+                const auto& sp = pCreateInfo->pSubpasses[i];
+                HostDepthSubpassMeta sm{};
+                if (sp.pDepthStencilAttachment) {
+                    sm.depthAttachment = sp.pDepthStencilAttachment->attachment;
+                    sm.depthLayout =
+                        m_vkEmulation->adjustImageLayout(sp.pDepthStencilAttachment->layout);
+                }
+                renderPassInfo.depthSubpasses.push_back(sm);
             }
         }
 
@@ -11736,6 +12082,61 @@ class VkDecoderGlobalState::Impl {
                 }
             }
         }
+#ifdef _WIN32
+        cmdBufferInfo->activeDepthPass = {};
+        if (rpInfo && cmdBufferInfo->cmdLevel == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+            !rpInfo->depthSubpasses.empty() && !rpInfo->depthAttachments.empty()) {
+            HostActiveDepthPass pass{};
+            pass.isPrimaryCmd = true;
+            pass.dynamic = false;
+            pass.currentSubpass = 0;
+            pass.subpasses = rpInfo->depthSubpasses;
+            pass.attachments = rpInfo->depthAttachments;
+            if (attachmentBeginInfo && attachmentBeginInfo->pAttachments) {
+                pass.fbViews.assign(attachmentBeginInfo->pAttachments,
+                                    attachmentBeginInfo->pAttachments +
+                                        attachmentBeginInfo->attachmentCount);
+                for (VkImageView v : pass.fbViews) {
+                    auto* ivi = gfxstream::base::find(mImageViewInfo, v);
+                    pass.fbImages.push_back(ivi ? ivi->image : VK_NULL_HANDLE);
+                    pass.fbFormats.push_back(ivi ? ivi->format : VK_FORMAT_UNDEFINED);
+                }
+            } else {
+                pass.fbImages = fbInfo->attachedImages;
+                pass.fbViews = fbInfo->attachedImageViews;
+                pass.fbFormats = fbInfo->attachedFormats;
+            }
+            const uint32_t dIdx = pass.subpasses[0].depthAttachment;
+            if (dIdx != VK_ATTACHMENT_UNUSED && dIdx < pass.attachments.size() &&
+                dIdx < pass.fbImages.size()) {
+                const VkImage dImg = pass.fbImages[dIdx];
+                auto* dImgInfo = (dImg != VK_NULL_HANDLE) ? gfxstream::base::find(mImageInfo, dImg)
+                                                          : nullptr;
+                if (dImgInfo && dImgInfo->depthCaptureCandidate) {
+                    pass.active = true;
+                    pass.depthImage = dImg;
+                    pass.depthView = dIdx < pass.fbViews.size() ? pass.fbViews[dIdx] : VK_NULL_HANDLE;
+                    pass.depthFormat = pass.attachments[dIdx].format;
+                    pass.currentLayout = pass.subpasses[0].depthLayout;
+                    pass.finalLayout = pass.attachments[dIdx].finalLayout;
+                    pass.width = dImgInfo->imageCreateInfoShallow.extent.width;
+                    pass.height = dImgInfo->imageCreateInfoShallow.extent.height;
+                    pass.depthImageGeneration = dImgInfo->boxed.toRaw();
+                    pass.commandBufferGeneration = cmdBufferInfo->boxed.toRaw();
+                    pass.recordingGeneration =
+                        mDepthRecordingSerial.fetch_add(1, std::memory_order_relaxed);
+                    if (pass.attachments[dIdx].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                        pRenderPassBegin->pClearValues &&
+                        dIdx < pRenderPassBegin->clearValueCount) {
+                        pass.hasDepthClear = true;
+                        pass.depthClearValue =
+                            pRenderPassBegin->pClearValues[dIdx].depthStencil.depth;
+                    }
+                    cmdBufferInfo->activeDepthPass = std::move(pass);
+                }
+            }
+        }
+#endif
         return true;
     }
 
@@ -11840,6 +12241,56 @@ class VkDecoderGlobalState::Impl {
                                 const VkRenderingInfo* pRenderingInfo) {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
+        VkRenderingInfo localRenderingInfo{};
+        VkRenderingAttachmentInfo localDepthAtt{};
+#ifdef _WIN32
+        if (pRenderingInfo && pRenderingInfo->pDepthAttachment &&
+            pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* cbi = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+            auto* ivi = gfxstream::base::find(mImageViewInfo,
+                                              pRenderingInfo->pDepthAttachment->imageView);
+            auto* imgInfo = (ivi && ivi->image) ? gfxstream::base::find(mImageInfo, ivi->image)
+                                                : nullptr;
+            if (cbi && ivi && imgInfo && imgInfo->depthCaptureCandidate) {
+                if (pRenderingInfo->pDepthAttachment->storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+                    localRenderingInfo = *pRenderingInfo;
+                    localDepthAtt = *pRenderingInfo->pDepthAttachment;
+                    localDepthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    localRenderingInfo.pDepthAttachment = &localDepthAtt;
+                    pRenderingInfo = &localRenderingInfo;
+                }
+                if (cbi->cmdLevel == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+                    HostActiveDepthPass pass{};
+                    pass.active = true;
+                    pass.dynamic = true;
+                    pass.isPrimaryCmd = true;
+                    pass.depthImage = ivi->image;
+                    pass.depthView = pRenderingInfo->pDepthAttachment->imageView;
+                    pass.depthFormat =
+                        (ivi->format != VK_FORMAT_UNDEFINED)
+                            ? ivi->format
+                            : imgInfo->imageCreateInfoShallow.format;
+                    pass.currentLayout =
+                        m_vkEmulation->adjustImageLayout(pRenderingInfo->pDepthAttachment->imageLayout);
+                    pass.finalLayout = pass.currentLayout;
+                    pass.width = imgInfo->imageCreateInfoShallow.extent.width;
+                    pass.height = imgInfo->imageCreateInfoShallow.extent.height;
+                    pass.depthImageGeneration = imgInfo->boxed.toRaw();
+                    pass.commandBufferGeneration = cbi->boxed.toRaw();
+                    pass.recordingGeneration =
+                        mDepthRecordingSerial.fetch_add(1, std::memory_order_relaxed);
+                    if (pRenderingInfo->pDepthAttachment->loadOp ==
+                        VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                        pass.hasDepthClear = true;
+                        pass.depthClearValue =
+                            pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+                    }
+                    cbi->activeDepthPass = std::move(pass);
+                }
+            }
+        }
+#endif
         if (registerRenderingInfo(commandBuffer, pRenderingInfo)) {
             if (vk->vkCmdBeginRendering) {
                 vk->vkCmdBeginRendering(commandBuffer, pRenderingInfo);
@@ -11983,6 +12434,8 @@ class VkDecoderGlobalState::Impl {
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mFramebufferInfo, *pFramebuffer);
         auto& framebufferInfo = mFramebufferInfo[*pFramebuffer];
         framebufferInfo.device = device;
+        framebufferInfo.width = pCreateInfo->width;
+        framebufferInfo.height = pCreateInfo->height;
 
         if ((pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) == 0 &&
             pCreateInfo->pAttachments) {
@@ -11991,13 +12444,19 @@ class VkDecoderGlobalState::Impl {
             // It might be better to check for VK_QUEUE_FAMILY_EXTERNAL in pipeline barrier.
             // But the guest does not always add it to pipeline barrier.
             framebufferInfo.attachedImages.reserve(pCreateInfo->attachmentCount);
+            framebufferInfo.attachedImageViews.reserve(pCreateInfo->attachmentCount);
+            framebufferInfo.attachedFormats.reserve(pCreateInfo->attachmentCount);
             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
                 auto* imageViewInfo = gfxstream::base::find(mImageViewInfo, pCreateInfo->pAttachments[i]);
                 if (!imageViewInfo) {
                     framebufferInfo.attachedImages.push_back(VK_NULL_HANDLE);
+                    framebufferInfo.attachedImageViews.push_back(VK_NULL_HANDLE);
+                    framebufferInfo.attachedFormats.push_back(VK_FORMAT_UNDEFINED);
                     continue;
                 }
                 framebufferInfo.attachedImages.push_back(imageViewInfo->image);
+                framebufferInfo.attachedImageViews.push_back(pCreateInfo->pAttachments[i]);
+                framebufferInfo.attachedFormats.push_back(imageViewInfo->format);
                 if (imageViewInfo->boundColorBuffer.has_value()) {
                     framebufferInfo.attachedColorBuffers.push_back(
                         imageViewInfo->boundColorBuffer.value());
@@ -14541,7 +15000,204 @@ class VkDecoderGlobalState::Impl {
     bool mUseOldMemoryCleanupPath = false;
 
     std::mutex mMutex;
+#ifdef _WIN32
+    std::atomic<uint64_t> mDepthSubmitSerial{1};
+    std::atomic<uint64_t> mDepthRecordingSerial{1};
+#endif
 
+   public:
+    void trackDepthDraw(VkCommandBuffer cmd) {
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+        if (!cbi || !cbi->activeDepthPass.active) return;
+        auto& pass = cbi->activeDepthPass;
+        if (pass.drawCalls != UINT32_MAX) ++pass.drawCalls;
+
+        const auto* pipe = gfxstream::base::find(mPipelineInfo, cbi->boundGraphicsPipeline);
+        if (!pipe || !pipe->depthState.valid) {
+            pass.compareAmbiguous = true;
+            return;
+        }
+        const VkBool32 testEnable = pipe->depthState.depthTestDynamic
+                                        ? cbi->dynamicDepthTest.value_or(VK_FALSE)
+                                        : pipe->depthState.depthTestEnable;
+        const VkBool32 writeEnable = pipe->depthState.depthWriteDynamic
+                                         ? cbi->dynamicDepthWrite.value_or(VK_FALSE)
+                                         : pipe->depthState.depthWriteEnable;
+        const VkCompareOp cmpOp = pipe->depthState.depthCompareDynamic
+                                      ? cbi->dynamicDepthCompareOp.value_or(VK_COMPARE_OP_ALWAYS)
+                                      : pipe->depthState.depthCompareOp;
+        if (!testEnable || !writeEnable) return;
+
+        if (pass.depthWriteDraws != UINT32_MAX) ++pass.depthWriteDraws;
+        if (!pass.hasCompareOp) {
+            pass.hasCompareOp = true;
+            pass.compareOp = cmpOp;
+        } else if (pass.compareOp != cmpOp) {
+            const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
+                                   pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+            const bool curLess =
+                (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+            const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
+                                      pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+            const bool curGreater =
+                (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+            if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
+                pass.compareAmbiguous = true;
+            }
+        }
+#else
+        (void)cmd;
+#endif
+    }
+
+    void trackDepthClear(VkCommandBuffer cmd, uint32_t attachmentCount,
+                         const VkClearAttachment* pAttachments) {
+#ifdef _WIN32
+        if (!attachmentCount || !pAttachments) return;
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+        if (!cbi || !cbi->activeDepthPass.active) return;
+        for (uint32_t i = 0; i < attachmentCount; ++i) {
+            if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                cbi->activeDepthPass.hasDepthClear = true;
+                cbi->activeDepthPass.depthClearValue = pAttachments[i].clearValue.depthStencil.depth;
+            }
+        }
+#else
+        (void)cmd;
+        (void)attachmentCount;
+        (void)pAttachments;
+#endif
+    }
+
+    void trackDepthNextSubpass(VkCommandBuffer cmd) {
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+        if (!cbi || !cbi->activeDepthPass.active || cbi->activeDepthPass.dynamic) return;
+        auto& pass = cbi->activeDepthPass;
+        if (pass.currentSubpass + 1 < pass.subpasses.size()) {
+            ++pass.currentSubpass;
+            const uint32_t dIdx = pass.subpasses[pass.currentSubpass].depthAttachment;
+            if (dIdx != VK_ATTACHMENT_UNUSED && dIdx < pass.attachments.size() &&
+                dIdx < pass.fbImages.size()) {
+                pass.currentLayout = pass.subpasses[pass.currentSubpass].depthLayout;
+                pass.finalLayout = pass.attachments[dIdx].finalLayout;
+            }
+        }
+#else
+        (void)cmd;
+#endif
+    }
+
+    void trackDepthDynamic(VkCommandBuffer cmd, uint32_t field, uint32_t value) {
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+        if (!cbi) return;
+        if (field == 0) {
+            cbi->dynamicDepthTest = VkBool32(value);
+        } else if (field == 1) {
+            cbi->dynamicDepthWrite = VkBool32(value);
+        } else if (field == 2) {
+            cbi->dynamicDepthCompareOp = VkCompareOp(value);
+        }
+#else
+        (void)cmd;
+        (void)field;
+        (void)value;
+#endif
+    }
+
+    void finishDepthCapture(VkCommandBuffer cmd, bool dynamic) {
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+        if (!cbi) return;
+        HostActiveDepthPass pass = std::move(cbi->activeDepthPass);
+        cbi->activeDepthPass = {};
+
+        if (!pass.active || pass.dynamic != dynamic || !pass.isPrimaryCmd ||
+            pass.depthWriteDraws == 0 || pass.width < 320 || pass.height < 180) {
+            return;
+        }
+        if (pass.width == pass.height && pass.width < 2048) {
+            return;
+        }
+        if (!capture_v4_bridge::isTransportActive()) {
+            return;
+        }
+
+        auto* devInfo = gfxstream::base::find(mDeviceInfo, cbi->device);
+        auto* imgInfo = gfxstream::base::find(mImageInfo, pass.depthImage);
+        if (!devInfo || !imgInfo || !devInfo->depthScratch || !devInfo->depthScratch->enabled()) {
+            return;
+        }
+
+        VulkanDispatch* vk = dispatch_VkCommandBuffer(cbi->boxed);
+        if (!vk) return;
+
+        if (imgInfo->depthCaptureView == VK_NULL_HANDLE) {
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = pass.depthImage;
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = pass.depthFormat;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            if (vk->vkCreateImageView(cbi->device, &ivci, nullptr, &imgInfo->depthCaptureView) !=
+                VK_SUCCESS) {
+                return;
+            }
+        }
+
+        if (!devInfo->depthScratch->ensureScratch(pass.width, pass.height)) {
+            return;
+        }
+
+        const uint32_t scratchSlot = devInfo->depthScratch->allocateScratchSlot();
+        const VkImageLayout restoreLayout =
+            (pass.finalLayout != VK_IMAGE_LAYOUT_UNDEFINED) ? pass.finalLayout : pass.currentLayout;
+
+        if (!devInfo->depthScratch->encodeExtract(cmd, pass.depthImage, imgInfo->depthCaptureView,
+                                                  pass.depthFormat, pass.currentLayout,
+                                                  restoreLayout, scratchSlot)) {
+            return;
+        }
+
+        cbi->imageLayouts[pass.depthImage] =
+            (restoreLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+             restoreLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                : restoreLayout;
+
+        depth_classifier::DepthPassCandidate cand{};
+        cand.image = pass.depthImage;
+        cand.view = imgInfo->depthCaptureView;
+        cand.format = pass.depthFormat;
+        cand.layout = cbi->imageLayouts[pass.depthImage];
+        cand.width = pass.width;
+        cand.height = pass.height;
+        cand.depthWriteDraws = pass.depthWriteDraws;
+        cand.totalDraws = pass.drawCalls;
+        cand.hasDepthClear = pass.hasDepthClear;
+        cand.depthClearValue = pass.depthClearValue;
+        cand.hasCompareOp = pass.hasCompareOp;
+        cand.compareOp = pass.compareOp;
+        cand.compareAmbiguous = pass.compareAmbiguous;
+        cand.scratchSlot = scratchSlot;
+        cand.scratchRecorded = true;
+        cand.depthImageGeneration = pass.depthImageGeneration;
+        cand.commandBufferGeneration = pass.commandBufferGeneration;
+        cand.recordingGeneration = pass.recordingGeneration;
+        cbi->depthPassCandidates.push_back(cand);
+#else
+        (void)cmd;
+        (void)dynamic;
+#endif
+    }
+
+   private:
     bool isBindingFeasibleForAlloc(const DescriptorPoolInfo::PoolState& poolState,
                                    const VkDescriptorSetLayoutBinding& binding) {
         if (binding.descriptorCount && (poolState.type != binding.descriptorType)) {
@@ -16570,6 +17226,28 @@ void VkDecoderGlobalState::deviceMemoryTransform_fromhost(
 }
 
 VkDecoderSnapshot* VkDecoderGlobalState::snapshot() { return mImpl->snapshot(); }
+
+void VkDecoderGlobalState::trackDepthDraw(VkCommandBuffer commandBuffer) {
+    mImpl->trackDepthDraw(commandBuffer);
+}
+
+void VkDecoderGlobalState::trackDepthClear(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+                                           const VkClearAttachment* pAttachments) {
+    mImpl->trackDepthClear(commandBuffer, attachmentCount, pAttachments);
+}
+
+void VkDecoderGlobalState::trackDepthNextSubpass(VkCommandBuffer commandBuffer) {
+    mImpl->trackDepthNextSubpass(commandBuffer);
+}
+
+void VkDecoderGlobalState::trackDepthDynamic(VkCommandBuffer commandBuffer, uint32_t field,
+                                             uint32_t value) {
+    mImpl->trackDepthDynamic(commandBuffer, field, value);
+}
+
+void VkDecoderGlobalState::finishDepthCapture(VkCommandBuffer commandBuffer, bool dynamic) {
+    mImpl->finishDepthCapture(commandBuffer, dynamic);
+}
 
 #define DEFINE_TRANSFORMED_TYPE_IMPL(type)                                                        \
     void VkDecoderGlobalState::transformImpl_##type##_tohost(const type* val, uint32_t count) {   \

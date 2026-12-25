@@ -83,6 +83,12 @@ class VkDecoderGlobalState {
     static void reset();
 
     // Snapshot save/load
+    void trackDepthDraw(VkCommandBuffer commandBuffer);
+    void trackDepthClear(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+                         const VkClearAttachment* pAttachments);
+    void trackDepthNextSubpass(VkCommandBuffer commandBuffer);
+    void trackDepthDynamic(VkCommandBuffer commandBuffer, uint32_t field, uint32_t value);
+    void finishDepthCapture(VkCommandBuffer commandBuffer, bool dynamic);
     void invalidateRenderInputTimeline(VkSemaphore);
     VkResult onModavdSubmitRenderInputs(const ProcessResources*,const uint8_t*,size_t);
     bool snapshotsEnabled() const;

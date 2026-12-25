@@ -24,6 +24,7 @@ extern "C" {
 #include "frame_buffer.h"
 #include "explicit_render_present_service.h"
 #include "explicit_render_present_transport.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 
 #include "gfxstream/strings.h"
 #include "gfxstream/common/build_info.h"
@@ -959,21 +960,21 @@ VG_EXPORT void stream_renderer_modavd_present_close(void* endpoint) {
 
 VG_EXPORT int stream_renderer_modavd_present_transport_start(uint64_t read, uint64_t write) {
 #ifdef _WIN32
-    return gfxstream::host::present_input::startTransport(read, write);
+    return gfxstream::host::capture_v4_bridge::startTransport(read, write);
 #else
     (void)read;(void)write;return 0;
 #endif
 }
 VG_EXPORT int stream_renderer_modavd_present_transport_ready() {
 #ifdef _WIN32
-    return gfxstream::host::present_input::transportReady();
+    return gfxstream::host::capture_v4_bridge::transportReady();
 #else
     return 0;
 #endif
 }
 VG_EXPORT void stream_renderer_modavd_present_transport_stop() {
 #ifdef _WIN32
-    gfxstream::host::present_input::stopTransport();
+    gfxstream::host::capture_v4_bridge::stopTransport();
 #endif
 }
 

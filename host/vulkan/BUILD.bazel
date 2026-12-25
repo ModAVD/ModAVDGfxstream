@@ -111,6 +111,7 @@ cc_library(
     name = "gfxstream_vulkan_server",
     srcs = [
         "buffer_vk.cpp",
+        "capture_v4_producer.cpp",
         "color_buffer_vk.cpp",
         "compositor_vk.cpp",
         "debug_utils_helper.cpp",
@@ -144,7 +145,9 @@ cc_library(
     ],
     hdrs = [
         "buffer_vk.h",
+        "capture_v4_producer.h",
         "color_buffer_vk.h",
+        "host-depth-capture.h",
         "compositor_fragment_shader.h",
         "compositor_vertex_shader.h",
         "compositor_vk.h",
@@ -202,6 +205,9 @@ cc_library(
     linkopts = GFXSTREAM_HOST_LINKOPTS + select({
         "@platforms//os:windows": [
             "-DEFAULTLIB:Advapi32.lib",
+            "-DEFAULTLIB:d3d12.lib",
+            "-DEFAULTLIB:dxgi.lib",
+            "-DEFAULTLIB:dxguid.lib",
         ],
         "//conditions:default": [],
     }),
@@ -661,6 +667,25 @@ cc_test(
         "//host/testlibs/support:gfxstream_host_testing_support",
         "//host/vulkan/cereal:gfxstream_vulkan_cereal",
         "//host/vulkan/emulated_textures:gfxstream_host_vulkan_emulated_textures",
+        "//third_party/vulkan:gfxstream_vulkan_headers",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+
+cc_test(
+    name = "gfxstream_depth_classifier_tests",
+    srcs = [
+        "depth_classifier_unittest.cpp",
+    ],
+    copts = GFXSTREAM_HOST_COPTS,
+    linkopts = GFXSTREAM_HOST_LINKOPTS,
+    local_defines = GFXSTREAM_HOST_DEFINES,
+    deps = [
+        ":gfxstream_vulkan_server",
+        "//common/base:gfxstream_common_base",
+        "//host/common:gfxstream_host_common",
         "//third_party/vulkan:gfxstream_vulkan_headers",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

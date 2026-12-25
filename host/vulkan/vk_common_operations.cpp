@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "compositor_vk.h"
+#include "capture_v4_producer.h"
 #include "gfxstream/Macros.h"
 #include "gfxstream/Optional.h"
 #include "gfxstream/Tracing.h"
@@ -1256,6 +1257,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         deviceInfos[i].hasNvidiaDeviceDiagnosticCheckpointsExtension =
             vk_util::extensionSupported(deviceExts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 
+#ifdef _WIN32
+        deviceInfos[i].supportsWin32ExternalSemaphore =
+            vk_util::extensionSupported(deviceExts, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME) &&
+            (deviceInfos[i].physdevProps.apiVersion >= VK_API_VERSION_1_1 ||
+             vk_util::extensionSupported(deviceExts, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME));
+        const bool timelineExtSupported =
+            vk_util::extensionSupported(deviceExts, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        deviceInfos[i].needsTimelineSemaphoreExtension =
+            (deviceInfos[i].physdevProps.apiVersion < VK_API_VERSION_1_2) && timelineExtSupported;
+#endif
+
         if (emulation->mGetPhysicalDeviceFeatures2Func) {
             VkPhysicalDeviceFeatures2 features2 = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -1296,6 +1308,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
                 vk_append_struct(&features2Chain, &frameBoundaryFeatures);
             }
 
+            VkPhysicalDeviceTimelineSemaphoreFeatures timelineSemaphoreFeatures = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                .timelineSemaphore = VK_FALSE,
+            };
+            const bool timelineFeatureQueryable =
+                (deviceInfos[i].physdevProps.apiVersion >= VK_API_VERSION_1_2) ||
+                vk_util::extensionSupported(deviceExts, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            if (timelineFeatureQueryable) {
+                vk_append_struct(&features2Chain, &timelineSemaphoreFeatures);
+            }
+
             VkPhysicalDeviceRobustness2FeaturesEXT robustness2Features = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             const bool robustnessRequested = emulation->mFeatures.VulkanRobustness.enabled();
@@ -1315,6 +1338,8 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 
             deviceInfos[i].supportsPrivateData = (privateDataFeatures.privateData == VK_TRUE);
             deviceInfos[i].supportsFrameBoundary = (frameBoundaryFeatures.frameBoundary == VK_TRUE);
+            deviceInfos[i].supportsTimelineSemaphore =
+                (timelineSemaphoreFeatures.timelineSemaphore == VK_TRUE);
 
             // Enable robustness only when requested
             if (robustnessRequested && robustnessSupported) {
@@ -1532,6 +1557,19 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         selectedDeviceExtensionNames.emplace(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
 
+#ifdef _WIN32
+    if (emulation->mDeviceInfo.supportsWin32ExternalSemaphore) {
+        selectedDeviceExtensionNames.emplace(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+        if (emulation->mDeviceInfo.physdevProps.apiVersion < VK_API_VERSION_1_1) {
+            selectedDeviceExtensionNames.emplace(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
+        }
+    }
+    if (emulation->mDeviceInfo.supportsTimelineSemaphore &&
+        emulation->mDeviceInfo.needsTimelineSemaphoreExtension) {
+        selectedDeviceExtensionNames.emplace(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    }
+#endif
+
     std::vector<const char*> selectedDeviceExtensionNamesC;
     selectedDeviceExtensionNamesC.reserve(selectedDeviceExtensionNames.size());
     for (const std::string& name : selectedDeviceExtensionNames) {
@@ -1613,6 +1651,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
         if (r2features.robustBufferAccess2) {
             physicalDeviceFeatures.features.robustBufferAccess = VK_TRUE;
         }
+    }
+
+    VkPhysicalDeviceTimelineSemaphoreFeatures timelineSemFeatures = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .timelineSemaphore = VK_TRUE,
+    };
+    if (emulation->mDeviceInfo.supportsTimelineSemaphore) {
+        vk_append_struct(&deviceCiChain, &timelineSemFeatures);
     }
 
     res = ivk->vkCreateDevice(emulation->mPhysicalDevice, &dCi, nullptr, &emulation->mDevice);
@@ -1740,6 +1786,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
 
     GFXSTREAM_VERBOSE("Vulkan global emulation state successfully initialized.");
     get_gfxstream_vm_operations().add_crash_reporter_log("Vulkan emulation initialized");
+
+#ifdef _WIN32
+    emulation->mCaptureV4Producer = std::make_unique<CaptureV4Producer>(*emulation);
+    if (!emulation->mCaptureV4Producer->init()) {
+        GFXSTREAM_WARNING("CaptureV4Producer initialization skipped or unsupported on host GPU.");
+        emulation->mCaptureV4Producer.reset();
+    }
+#endif
 
     return emulation;
 }
@@ -1993,6 +2047,7 @@ VkEmulation::~VkEmulation() {
     mDisplayVk.reset();
     mCompositorVk.reset();
     mUdmabufCreator.reset();
+    mCaptureV4Producer.reset();
 
     if (mDvk) {
         for (auto& [cb,fence] : mTransferQueueCommandBufferPool) {

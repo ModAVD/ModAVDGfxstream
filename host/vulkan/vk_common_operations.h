@@ -77,6 +77,8 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
+class CaptureV4Producer;
+
 using gfxstream::base::UdmabufCreator;
 
 struct VulkanDispatch;
@@ -242,6 +244,13 @@ class VkEmulation {
 
     VkInstance getInstance();
     VulkanDispatch* getGlobalVkDispatch() const { return mGvk; }
+    VulkanDispatch* getInstanceDispatch() const { return mIvk; }
+    VulkanDispatch* getDeviceDispatch() const { return mDvk; }
+    VkPhysicalDevice getPhysicalDevice() const { return mPhysicalDevice; }
+    VkDevice getDevice() const { return mDevice; }
+    VkQueue getQueue() const { return mQueue; }
+    std::shared_ptr<gfxstream::base::Lock> getQueueLock() const { return mQueueLock; }
+    uint32_t getQueueFamilyIndex() const { return mQueueFamilyIndex; }
 
     std::string getGpuVendor() const;
     std::string getGpuName() const;
@@ -600,6 +609,9 @@ class VkEmulation {
         bool supportsNvidiaDeviceDiagnosticCheckpoints = false;
         bool supportsPrivateData = false;
         bool supportsFrameBoundary = false;
+        bool supportsWin32ExternalSemaphore = false;
+        bool supportsTimelineSemaphore = false;
+        bool needsTimelineSemaphoreExtension = false;
 
         std::vector<VkExtensionProperties> extensions;
 
@@ -864,6 +876,8 @@ class VkEmulation {
 
     // UdmabufCreator
     std::unique_ptr<UdmabufCreator> mUdmabufCreator;
+
+    std::unique_ptr<CaptureV4Producer> mCaptureV4Producer;
 
     std::optional<VVLConfiguration> mVVLConfig;
 };

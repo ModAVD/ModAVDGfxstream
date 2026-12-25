@@ -20,6 +20,7 @@
 #include <limits>
 
 #include "frame_buffer.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 #include "virtio_gpu_format_utils.h"
 
 namespace gfxstream {
@@ -837,6 +838,10 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
         FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
                                               mCreateArgs->height, format, mLinear.data(),
                                               mLinear.size());
+        if (capture_v4_bridge::isTransportActive() && mCreateArgs->width >= 320 &&
+            mCreateArgs->height >= 180) {
+            FrameBuffer::getFB()->notifyCaptureV4Scanout(mCreateArgs->handle);
+        }
     }
 
     return 0;

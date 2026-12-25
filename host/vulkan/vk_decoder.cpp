@@ -6652,6 +6652,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDraw(unboxed_commandBuffer, vertexCount, instanceCount, firstVertex,
                                   firstInstance);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -6695,6 +6696,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndexed(unboxed_commandBuffer, indexCount, instanceCount,
                                          firstIndex, vertexOffset, firstInstance);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -6735,6 +6737,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndirect(unboxed_commandBuffer, buffer, offset, drawCount, stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -6777,6 +6780,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndexedIndirect(unboxed_commandBuffer, buffer, offset, drawCount,
                                                  stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -6933,6 +6937,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdClearAttachments(unboxed_commandBuffer, attachmentCount, pAttachments,
                                               rectCount, pRects);
+                    m_state->trackDepthClear(unboxed_commandBuffer, attachmentCount, pAttachments);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -7055,6 +7060,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass(unboxed_commandBuffer, contents);
+                    m_state->trackDepthNextSubpass(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -7082,6 +7088,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass(unboxed_commandBuffer);
+                    m_state->finishDepthCapture(unboxed_commandBuffer, false);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -9047,6 +9054,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndirectCount(unboxed_commandBuffer, buffer, offset, countBuffer,
                                                countBufferOffset, maxDrawCount, stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -9096,6 +9104,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDrawIndexedIndirectCount(unboxed_commandBuffer, buffer, offset,
                                                       countBuffer, countBufferOffset, maxDrawCount,
                                                       stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -9258,6 +9267,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2(unboxed_commandBuffer, pSubpassBeginInfo,
                                           pSubpassEndInfo);
+                    m_state->trackDepthNextSubpass(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -9296,6 +9306,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2(unboxed_commandBuffer, pSubpassEndInfo);
+                    m_state->finishDepthCapture(unboxed_commandBuffer, false);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -10338,6 +10349,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRendering(unboxed_commandBuffer);
+                    m_state->finishDepthCapture(unboxed_commandBuffer, true);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -10605,6 +10617,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthTestEnable(unboxed_commandBuffer, depthTestEnable);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 0, uint32_t(depthTestEnable));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -10636,6 +10649,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthWriteEnable(unboxed_commandBuffer, depthWriteEnable);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 1, uint32_t(depthWriteEnable));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -10667,6 +10681,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthCompareOp(unboxed_commandBuffer, depthCompareOp);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 2, uint32_t(depthCompareOp));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -12329,6 +12344,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderingKHR(unboxed_commandBuffer);
+                    m_state->finishDepthCapture(unboxed_commandBuffer, true);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -13709,6 +13725,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2KHR(unboxed_commandBuffer, pSubpassBeginInfo,
                                              pSubpassEndInfo);
+                    m_state->trackDepthNextSubpass(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -13747,6 +13764,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2KHR(unboxed_commandBuffer, pSubpassEndInfo);
+                    m_state->finishDepthCapture(unboxed_commandBuffer, false);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -14455,6 +14473,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDrawIndirectCountKHR(unboxed_commandBuffer, buffer, offset,
                                                   countBuffer, countBufferOffset, maxDrawCount,
                                                   stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -14504,6 +14523,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDrawIndexedIndirectCountKHR(unboxed_commandBuffer, buffer, offset,
                                                          countBuffer, countBufferOffset,
                                                          maxDrawCount, stride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -17207,6 +17227,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     vk->vkCmdDrawIndirectByteCountEXT(
                         unboxed_commandBuffer, instanceCount, firstInstance, counterBuffer,
                         counterBufferOffset, counterOffset, vertexStride);
+                    m_state->trackDepthDraw(unboxed_commandBuffer);
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -18242,6 +18263,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthTestEnableEXT(unboxed_commandBuffer, depthTestEnable);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 0, uint32_t(depthTestEnable));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -18273,6 +18295,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthWriteEnableEXT(unboxed_commandBuffer, depthWriteEnable);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 1, uint32_t(depthWriteEnable));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -18304,6 +18327,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthCompareOpEXT(unboxed_commandBuffer, depthCompareOp);
+                    m_state->trackDepthDynamic(unboxed_commandBuffer, 2, uint32_t(depthCompareOp));
                 }
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {

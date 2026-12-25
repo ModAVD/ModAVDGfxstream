@@ -10,6 +10,8 @@ cc_library(
     name = "gfxstream_host_common",
     srcs = [
         "address_space_operations.cpp",
+        "capture_v4_bridge.cpp",
+        "capture_v4_transport.cpp",
         "display_operations.cpp",
         "display_surface.cpp",
         "display_surface_user.cpp",

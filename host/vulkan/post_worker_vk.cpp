@@ -18,6 +18,7 @@
 #include "color_buffer_vk.h"
 #include "display_vk.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 #include "gfxstream/host/display_operations.h"
 #include "gfxstream/host/global_state.h"
 #include "gfxstream/host/renderer_operations.h"
@@ -195,6 +196,20 @@ std::shared_future<void> PostWorkerVk::postImpl(
     for (int i = 0; i < kMaxPostRetries; i++) {
         auto result = m_displayVk->post(postCmd);
         if (result.success) {
+            if (cb && capture_v4_bridge::isTransportActive()) {
+                static std::atomic<uint64_t> sPostSerial{1};
+                const uint64_t serial = sPostSerial.fetch_add(1, std::memory_order_relaxed);
+                capture_v4_bridge::PresentColorRequest req{};
+                req.cbHandle = cb->getHndl();
+                req.width = cb->getWidth();
+                req.height = cb->getHeight();
+                req.zRotDeg = static_cast<uint32_t>((m_globalState->getZrot() % 360 + 360) % 360);
+                req.isGlSource = false;
+                req.postSerial = serial;
+                req.anbImageGeneration = req.cbHandle;
+                req.anbContentGeneration = serial;
+                capture_v4_bridge::notifyPresentColorBuffer(req);
+            }
             return result.postCompletedWaitable;
         }
     }

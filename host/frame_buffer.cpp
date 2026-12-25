@@ -15,6 +15,7 @@
 */
 
 #include "frame_buffer.h"
+#include "gfxstream/host/capture_v4_bridge.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -3083,6 +3084,35 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
                 observer->posted({colorBuffer, 0});
             }
         }
+        if (!m_subWin && capture_v4_bridge::isTransportActive() && colorBuffer &&
+            colorBuffer->getWidth() >= 320 && colorBuffer->getHeight() >= 180) {
+            static std::atomic<uint64_t> sFbPostSerial{1};
+            const uint64_t serial = sFbPostSerial.fetch_add(1, std::memory_order_relaxed);
+            capture_v4_bridge::PresentColorRequest req{};
+            req.cbHandle = colorBuffer->getHndl();
+            req.width = colorBuffer->getWidth();
+            req.height = colorBuffer->getHeight();
+            req.zRotDeg = static_cast<uint32_t>((getZrot() % 360 + 360) % 360);
+            req.postSerial = serial;
+            req.anbImageGeneration = req.cbHandle;
+            req.anbContentGeneration = serial;
+            if (colorBuffer->getColorBufferVk() != nullptr) {
+                colorBuffer->invalidateForBackend(Backend::VK);
+                req.isGlSource = false;
+                capture_v4_bridge::notifyPresentColorBuffer(req);
+            } else {
+                std::vector<uint8_t> pixels(static_cast<size_t>(req.width) * req.height * 4);
+                colorBuffer->readToBytes(0, 0, static_cast<int>(req.width),
+                                         static_cast<int>(req.height),
+                                         GfxstreamFormat::R8G8B8A8_UNORM, pixels.data(),
+                                         pixels.size());
+                req.isGlSource = true;
+                req.glBgraOrder = false;
+                req.glPixels = pixels.data();
+                req.glPixelsBytes = pixels.size();
+                capture_v4_bridge::notifyPresentColorBuffer(req);
+            }
+        }
     }
 
     // Send framebuffer (without FPS overlay) to callback.
@@ -6107,6 +6137,40 @@ RepresentativeColorBufferMemoryTypeInfo FrameBuffer::getRepresentativeColorBuffe
 void FrameBuffer::applyScreenshotBackground(const int width, const int height,
                                             const int numChannels, uint8_t* pixelDataInOut) {
     return mImpl->applyScreenshotBackground(width, height, numChannels, pixelDataInOut);
+}
+
+void FrameBuffer::notifyCaptureV4Scanout(HandleType colorBufferHandle) {
+    if (!capture_v4_bridge::isTransportActive() || !mImpl) return;
+    auto colorBuffer = mImpl->findColorBuffer(colorBufferHandle);
+    if (!colorBuffer) return;
+    const uint32_t w = colorBuffer->getWidth();
+    const uint32_t h = colorBuffer->getHeight();
+    if (w < 320 || h < 180) return;
+
+    static std::atomic<uint64_t> sScanoutSerial{1};
+    const uint64_t serial = sScanoutSerial.fetch_add(1, std::memory_order_relaxed);
+    capture_v4_bridge::PresentColorRequest req{};
+    req.cbHandle = colorBuffer->getHndl();
+    req.width = w;
+    req.height = h;
+    req.zRotDeg = static_cast<uint32_t>((mImpl->getZrot() % 360 + 360) % 360);
+    req.postSerial = serial;
+    req.anbImageGeneration = req.cbHandle;
+    req.anbContentGeneration = serial;
+    if (colorBuffer->getColorBufferVk() != nullptr) {
+        colorBuffer->invalidateForBackend(Backend::VK);
+        req.isGlSource = false;
+        capture_v4_bridge::notifyPresentColorBuffer(req);
+    } else {
+        std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+        colorBuffer->readToBytes(0, 0, static_cast<int>(w), static_cast<int>(h),
+                                 GfxstreamFormat::R8G8B8A8_UNORM, pixels.data(), pixels.size());
+        req.isGlSource = true;
+        req.glBgraOrder = false;
+        req.glPixels = pixels.data();
+        req.glPixelsBytes = pixels.size();
+        capture_v4_bridge::notifyPresentColorBuffer(req);
+    }
 }
 
 }  // namespace host
