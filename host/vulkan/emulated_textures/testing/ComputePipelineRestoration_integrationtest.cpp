@@ -207,6 +207,7 @@ class ComputePipelineRestorationAstcModeTest
     }
 
     void TearDown() override {
+        if (view != VK_NULL_HANDLE) vk->vkDestroyImageView(device, view, nullptr);
         ComputePipelineRestorationTest::TearDown();
         gfxstream::base::setEnvironmentVariable(kModeVariable, "");
     }
@@ -215,7 +216,22 @@ class ComputePipelineRestorationAstcModeTest
         ComputePipelineRestorationTest::createImage(GetParam().format);
         const auto mode = GpuDecompressionPipelineManager::astcBc3Mode();
         ASSERT_EQ(decideAstcBc3(mode, imageDesc).bc3, mode != AstcBc3Mode::Off);
+
+        // The guest samples the image through a view of the ASTC format. If a validation layer is
+        // installed, it checks that the host's view is valid.
+        VkImageViewCreateInfo viewInfo = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = unbox_VkImage(Boxed<VkImage>(image)),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = GetParam().format,
+            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                 .levelCount = 1,
+                                 .layerCount = 1},
+        };
+        VK_CHECK(vk->vkCreateImageView(device, &viewInfo, nullptr, &view));
     }
+
+    VkImageView view = VK_NULL_HANDLE;
 };
 
 INSTANTIATE_TEST_SUITE_P(

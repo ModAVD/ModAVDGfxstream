@@ -4966,6 +4966,7 @@ class VkDecoderGlobalState::Impl {
         auto* imageInfo = gfxstream::base::find(mImageInfo, originalImage);
         if (!deviceInfo || !imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
         VkImageViewCreateInfo createInfo;
+        VkImageViewUsageCreateInfo usageInfo;  // createInfo may point to it
         bool needEmulatedAlpha = false;
         if (deviceInfo->needEmulatedDecompression(pCreateInfo->format)) {
             if (imageInfo->compressInfo && imageInfo->compressInfo->outputImage()) {
@@ -4974,6 +4975,17 @@ class VkDecoderGlobalState::Impl {
                     imageInfo->compressInfo->getOutputFormatForView(pCreateInfo->format);
                 needEmulatedAlpha = CompressedImageInfo::needEmulatedAlpha(pCreateInfo->format);
                 createInfo.image = imageInfo->compressInfo->outputImage();
+                // The transcoder needs the storage usage on the output image, for its own views.
+                // This view would inherit it, but BC formats don't support it.
+                if (imageInfo->compressInfo->astcBc3Decision().bc3 &&
+                    !vk_find_struct<VkImageViewUsageCreateInfo>(pCreateInfo)) {
+                    usageInfo = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                        .pNext = createInfo.pNext,
+                        .usage = imageInfo->compressInfo->guestUsage(),
+                    };
+                    createInfo.pNext = &usageInfo;
+                }
                 pCreateInfo = &createInfo;
             }
         } else if (imageInfo->compressInfo) {

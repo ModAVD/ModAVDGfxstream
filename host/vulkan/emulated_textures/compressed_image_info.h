@@ -153,6 +153,8 @@ class CompressedImageInfo {
         return getOutputFormat(viewFormat, mAstcBc3.bc3);
     }
     const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
+    // The usage that the guest asked for. The output image has more, see getOutputCreateInfo().
+    VkImageUsageFlags guestUsage() const { return mGuestUsage; }
     void setOutputImage(VkImage image) { mOutputImage = image; }
     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
     bool successfullyDecompressedOnCpu() const {
@@ -216,7 +218,7 @@ class CompressedImageInfo {
     AstcBc3Decision mAstcBc3;
     AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
     AstcBc3StatsEntry mAstcBc3Stats;
-    // The guest's usage and flags, for the log line.
+    // The guest's usage and flags.
     VkImageUsageFlags mGuestUsage = 0;
     VkImageCreateFlags mGuestFlags = 0;
     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
