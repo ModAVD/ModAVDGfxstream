@@ -1156,6 +1156,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDraw((VkCommandBuffer)dispatchHandle, vertexCount, instanceCount,
                                   firstVertex, firstInstance);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDraw(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1181,6 +1182,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndexed((VkCommandBuffer)dispatchHandle, indexCount, instanceCount,
                                          firstIndex, vertexOffset, firstInstance);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndexed(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1205,6 +1207,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndirect((VkCommandBuffer)dispatchHandle, buffer, offset,
                                           drawCount, stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndirect(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1228,6 +1231,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdDrawIndexedIndirect((VkCommandBuffer)dispatchHandle, buffer, offset,
                                                  drawCount, stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndexedIndirect(
@@ -1352,6 +1356,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdClearAttachments((VkCommandBuffer)dispatchHandle, attachmentCount,
                                               pAttachments, rectCount, pRects);
+                    this->trackDepthClear((VkCommandBuffer)dispatchHandle, attachmentCount, pAttachments);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdClearAttachments(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1436,6 +1441,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 readStreamBytes(readStreamPtrPtr, &contents, sizeof(VkSubpassContents));
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass((VkCommandBuffer)dispatchHandle, contents);
+                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdNextSubpass(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1449,6 +1455,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                       "VkSubDecoder vkCmdEndRenderPass");
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass((VkCommandBuffer)dispatchHandle);
+                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdEndRenderPass(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1525,6 +1532,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     vk->vkCmdDrawIndirectCount((VkCommandBuffer)dispatchHandle, buffer, offset,
                                                countBuffer, countBufferOffset, maxDrawCount,
                                                stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndirectCount(
@@ -1555,6 +1563,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     vk->vkCmdDrawIndexedIndirectCount((VkCommandBuffer)dispatchHandle, buffer,
                                                       offset, countBuffer, countBufferOffset,
                                                       maxDrawCount, stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndexedIndirectCount(
@@ -1626,6 +1635,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
                                           pSubpassEndInfo);
+                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdNextSubpass2(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1649,6 +1659,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
+                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdEndRenderPass2(pool, snapshotApiCallHandle, nullptr, 0,
@@ -1975,6 +1986,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                       "VkSubDecoder vkCmdEndRendering");
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRendering((VkCommandBuffer)dispatchHandle);
+                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, true);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdEndRendering(pool, snapshotApiCallHandle, nullptr, 0,
@@ -2164,6 +2176,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 readStreamBytes(readStreamPtrPtr, &depthTestEnable, sizeof(VkBool32));
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthTestEnable((VkCommandBuffer)dispatchHandle, depthTestEnable);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 0, uint32_t(depthTestEnable));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthTestEnable(
@@ -2179,6 +2192,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 readStreamBytes(readStreamPtrPtr, &depthWriteEnable, sizeof(VkBool32));
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthWriteEnable((VkCommandBuffer)dispatchHandle, depthWriteEnable);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 1, uint32_t(depthWriteEnable));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthWriteEnable(
@@ -2194,6 +2208,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 readStreamBytes(readStreamPtrPtr, &depthCompareOp, sizeof(VkCompareOp));
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthCompareOp((VkCommandBuffer)dispatchHandle, depthCompareOp);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 2, uint32_t(depthCompareOp));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthCompareOp(
@@ -2609,6 +2624,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                                       "VkSubDecoder vkCmdEndRenderingKHR");
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderingKHR((VkCommandBuffer)dispatchHandle);
+                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, true);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdEndRenderingKHR(pool, snapshotApiCallHandle, nullptr, 0,
@@ -2804,6 +2820,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdNextSubpass2KHR((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
                                              pSubpassEndInfo);
+                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdNextSubpass2KHR(pool, snapshotApiCallHandle, nullptr, 0,
@@ -2827,6 +2844,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 }
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdEndRenderPass2KHR((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
+                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdEndRenderPass2KHR(
@@ -2858,6 +2876,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     vk->vkCmdDrawIndirectCountKHR((VkCommandBuffer)dispatchHandle, buffer, offset,
                                                   countBuffer, countBufferOffset, maxDrawCount,
                                                   stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndirectCountKHR(
@@ -2888,6 +2907,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     vk->vkCmdDrawIndexedIndirectCountKHR((VkCommandBuffer)dispatchHandle, buffer,
                                                          offset, countBuffer, countBufferOffset,
                                                          maxDrawCount, stride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndexedIndirectCountKHR(
@@ -3667,6 +3687,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                     vk->vkCmdDrawIndirectByteCountEXT(
                         (VkCommandBuffer)dispatchHandle, instanceCount, firstInstance,
                         counterBuffer, counterBufferOffset, counterOffset, vertexStride);
+                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdDrawIndirectByteCountEXT(
@@ -3944,6 +3965,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthTestEnableEXT((VkCommandBuffer)dispatchHandle,
                                                    depthTestEnable);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 0, uint32_t(depthTestEnable));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthTestEnableEXT(
@@ -3960,6 +3982,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthWriteEnableEXT((VkCommandBuffer)dispatchHandle,
                                                     depthWriteEnable);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 1, uint32_t(depthWriteEnable));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthWriteEnableEXT(
@@ -3975,6 +3998,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
                 readStreamBytes(readStreamPtrPtr, &depthCompareOp, sizeof(VkCompareOp));
                 if (CC_LIKELY(vk)) {
                     vk->vkCmdSetDepthCompareOpEXT((VkCommandBuffer)dispatchHandle, depthCompareOp);
+                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 2, uint32_t(depthCompareOp));
                 }
                 if (snapshotsEnabled()) {
                     this->snapshot()->vkCmdSetDepthCompareOpEXT(

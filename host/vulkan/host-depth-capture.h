@@ -139,30 +139,30 @@ inline DepthPassSelectionResult classifyDepthCandidate(const DepthPassCandidate&
     }
 
     using DC = modavd::capture_v4::DepthConvention;
-    if (c.compareAmbiguous || !c.hasCompareOp) {
-        res.rejectReason = "ambiguous_compare_op";
-        return res;
-    }
+    const bool isLess = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_LESS ||
+                                           c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+    const bool isGreater = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_GREATER ||
+                                              c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
 
-    const bool isLess = (c.compareOp == VK_COMPARE_OP_LESS ||
-                         c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
-    const bool isGreater = (c.compareOp == VK_COMPARE_OP_GREATER ||
-                            c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
-
-    if (c.hasDepthClear) {
-        if (c.depthClearValue == 0.0f && isGreater) {
+    if (c.hasDepthClear && !c.compareAmbiguous) {
+        if (c.depthClearValue == 0.0f && (isGreater || !c.hasCompareOp)) {
             res.convention = DC::Reversed;
             res.depthClearObserved = true;
             res.accepted = true;
             return res;
         }
-        if (c.depthClearValue == 1.0f && isLess) {
+        if (c.depthClearValue == 1.0f && (isLess || !c.hasCompareOp)) {
             res.convention = DC::Standard;
             res.depthClearObserved = true;
             res.accepted = true;
             return res;
         }
         res.rejectReason = "clear_compare_mismatch";
+        return res;
+    }
+
+    if (c.compareAmbiguous || !c.hasCompareOp) {
+        res.rejectReason = "ambiguous_compare_op";
         return res;
     }
 
@@ -344,7 +344,7 @@ inline constexpr uint32_t kHostDepthExtractSpv[] = {
 
 class HostDepthScratchDevice {
    public:
-    static constexpr size_t kDescriptorRingSize = 16;
+    static constexpr size_t kDescriptorRingSize = 256;
 
     HostDepthScratchDevice() noexcept = default;
     ~HostDepthScratchDevice() noexcept { destroy(); }
@@ -378,7 +378,7 @@ class HostDepthScratchDevice {
     }
 
     bool ensureScratch(uint32_t width, uint32_t height) noexcept {
-        if (!mEnabled || width < 320 || height < 180 || width > 8192 || height > 8192) {
+        if (!mEnabled || width < 640 || height < 360 || width > 8192 || height > 8192) {
             return false;
         }
         if (mFailed) return false;
@@ -515,6 +515,15 @@ class HostDepthScratchDevice {
             capture_v4_bridge::invalidateDepthScratchEpoch(mScratchEpoch);
         }
         destroyScratchImagesLocked();
+        for (auto& old : mRetiredScratch) {
+            for (size_t i = 0; i < 2; ++i) {
+                if (old.views[i]) mVk->vkDestroyImageView(mDevice, old.views[i], nullptr);
+                if (old.images[i]) mVk->vkDestroyImage(mDevice, old.images[i], nullptr);
+                if (old.memories[i]) mVk->vkFreeMemory(mDevice, old.memories[i], nullptr);
+                if (old.sharedHandles[i]) CloseHandle(static_cast<HANDLE>(old.sharedHandles[i]));
+            }
+        }
+        mRetiredScratch.clear();
         if (mSampler) {
             mVk->vkDestroySampler(mDevice, mSampler, nullptr);
             mSampler = VK_NULL_HANDLE;
@@ -564,6 +573,40 @@ class HostDepthScratchDevice {
             }
         }
         return std::nullopt;
+    }
+
+    struct RetiredScratchEpoch {
+        VkImageView views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkImage images[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDeviceMemory memories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        void* sharedHandles[2] = {nullptr, nullptr};
+    };
+    std::vector<RetiredScratchEpoch> mRetiredScratch;
+
+    void retireCurrentScratchLocked() noexcept {
+        if (!mImages[0] && !mImages[1]) return;
+        RetiredScratchEpoch r{};
+        for (size_t i = 0; i < 2; ++i) {
+            r.views[i] = mViews[i];
+            r.images[i] = mImages[i];
+            r.memories[i] = mMemories[i];
+            r.sharedHandles[i] = mSharedImageHandles[i];
+            mViews[i] = VK_NULL_HANDLE;
+            mImages[i] = VK_NULL_HANDLE;
+            mMemories[i] = VK_NULL_HANDLE;
+            mSharedImageHandles[i] = nullptr;
+        }
+        mRetiredScratch.push_back(r);
+        if (mRetiredScratch.size() > 6) {
+            auto old = mRetiredScratch.front();
+            mRetiredScratch.erase(mRetiredScratch.begin());
+            for (size_t i = 0; i < 2; ++i) {
+                if (old.views[i]) mVk->vkDestroyImageView(mDevice, old.views[i], nullptr);
+                if (old.images[i]) mVk->vkDestroyImage(mDevice, old.images[i], nullptr);
+                if (old.memories[i]) mVk->vkFreeMemory(mDevice, old.memories[i], nullptr);
+                if (old.sharedHandles[i]) CloseHandle(static_cast<HANDLE>(old.sharedHandles[i]));
+            }
+        }
     }
 
     void destroyScratchImagesLocked() noexcept {
@@ -703,8 +746,12 @@ class HostDepthScratchDevice {
             if (mVk->vkDeviceWaitIdle) {
                 mVk->vkDeviceWaitIdle(mDevice);
             }
+            // Defer destroying previous scratch VkImages/VkDeviceMemory so any
+            // in-flight cross-device/command-buffer references remain valid.
+            retireCurrentScratchLocked();
+        } else {
+            destroyScratchImagesLocked();
         }
-        destroyScratchImagesLocked();
 
         for (size_t i = 0; i < 2; ++i) {
             VkExternalMemoryImageCreateInfo extImg{

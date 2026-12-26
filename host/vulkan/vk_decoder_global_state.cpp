@@ -3150,7 +3150,7 @@ class VkDecoderGlobalState::Impl {
         };
         VkPhysicalDeviceVulkan12Features depthVk12Storage{};
         std::vector<VkBaseOutStructure> depthPnextScratch;
-        if (!qaProtectedRequested && !snapshotsEnabled()) {
+        if (!qaProtectedRequested && !snapshotsEnabled() && capture_v4_bridge::isTransportActive()) {
             VkPhysicalDeviceProperties props{};
             vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
             auto hasExtension=[](const auto& extensions,const char* name) {
@@ -4399,7 +4399,8 @@ class VkDecoderGlobalState::Impl {
         bool trackedDepthCandidate = false;
         VkImageCreateInfo depthCreateInfo;
 #ifdef _WIN32
-        if (deviceInfo->depthWin32InteropCapable && !nativeBufferANDROID && !needDecompression &&
+        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
+            !nativeBufferANDROID && !needDecompression &&
             depth_classifier::isDepthFormat(pCreateInfo->format) &&
             pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->extent.width >= 320 &&
             pCreateInfo->extent.height >= 180 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT) {
@@ -10735,7 +10736,7 @@ class VkDecoderGlobalState::Impl {
             deviceOpTracker = deviceInfo->deviceOpTracker;
 
 #ifdef _WIN32
-            if (!sharedQueue && deviceInfo->depthScratch && deviceInfo->depthScratch->enabled() &&
+            if (deviceInfo->depthScratch && deviceInfo->depthScratch->enabled() &&
                 capture_v4_bridge::isTransportActive()) {
                 std::vector<depth_classifier::DepthPassCandidate> submittedCands;
                 for (uint32_t i = 0; i < submitCount; i++) {
@@ -11628,6 +11629,9 @@ class VkDecoderGlobalState::Impl {
                 cmdBufferInfo->computePipeline = pipeline;
             }
         } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+#ifdef _WIN32
+            if (!capture_v4_bridge::isTransportActive()) return;
+#endif
             std::lock_guard<std::mutex> lock(mMutex);
             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo) {
@@ -11706,7 +11710,8 @@ class VkDecoderGlobalState::Impl {
 
         bool hasDepthStoreOverride = false;
 #ifdef _WIN32
-        if (deviceInfo->depthWin32InteropCapable && pCreateInfo->pAttachments) {
+        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
+            pCreateInfo->pAttachments) {
             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
                 if (depth_classifier::isDepthFormat(pCreateInfo->pAttachments[i].format) &&
                     pCreateInfo->pAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
@@ -11727,7 +11732,7 @@ class VkDecoderGlobalState::Impl {
                         CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
                 }
 #ifdef _WIN32
-                if (deviceInfo->depthWin32InteropCapable &&
+                if (hasDepthStoreOverride &&
                     depth_classifier::isDepthFormat(attachment.format)) {
                     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 }
@@ -11849,7 +11854,7 @@ class VkDecoderGlobalState::Impl {
 
         bool hasDepthStoreOverride2 = false;
 #ifdef _WIN32
-        if (pCreateInfo->pAttachments) {
+        if (capture_v4_bridge::isTransportActive() && pCreateInfo->pAttachments) {
             auto* dInfo = gfxstream::base::find(mDeviceInfo, device);
             if (dInfo && dInfo->depthWin32InteropCapable) {
                 for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
@@ -15008,6 +15013,7 @@ class VkDecoderGlobalState::Impl {
    public:
     void trackDepthDraw(VkCommandBuffer cmd) {
 #ifdef _WIN32
+        if (!capture_v4_bridge::isTransportActive()) return;
         std::lock_guard<std::mutex> lock(mMutex);
         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
         if (!cbi || !cbi->activeDepthPass.active) return;
@@ -15031,20 +15037,22 @@ class VkDecoderGlobalState::Impl {
         if (!testEnable || !writeEnable) return;
 
         if (pass.depthWriteDraws != UINT32_MAX) ++pass.depthWriteDraws;
-        if (!pass.hasCompareOp) {
-            pass.hasCompareOp = true;
-            pass.compareOp = cmpOp;
-        } else if (pass.compareOp != cmpOp) {
-            const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
-                                   pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
-            const bool curLess =
-                (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
-            const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
-                                      pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
-            const bool curGreater =
-                (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
-            if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
-                pass.compareAmbiguous = true;
+        const bool curLess =
+            (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+        const bool curGreater =
+            (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+        if (curLess || curGreater) {
+            if (!pass.hasCompareOp) {
+                pass.hasCompareOp = true;
+                pass.compareOp = cmpOp;
+            } else if (pass.compareOp != cmpOp) {
+                const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
+                                       pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+                const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
+                                          pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+                if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
+                    pass.compareAmbiguous = true;
+                }
             }
         }
 #else
@@ -15120,8 +15128,32 @@ class VkDecoderGlobalState::Impl {
         cbi->activeDepthPass = {};
 
         if (!pass.active || pass.dynamic != dynamic || !pass.isPrimaryCmd ||
-            pass.depthWriteDraws == 0 || pass.width < 320 || pass.height < 180) {
+            pass.depthWriteDraws == 0 || pass.width < 640 || pass.height < 360) {
             return;
+        }
+        // Skip square shadow maps, oversized shadow atlases (e.g. 3072x2048 on a
+        // 1280x720 display), and non-display-aspect passes BEFORE ensureScratch() so
+        // we never destroy/rebuild the shared cross-process depth scratch mid-frame.
+        if (pass.width == pass.height) {
+            return;
+        }
+        if (auto* gsAspect = m_vkEmulation ? m_vkEmulation->getGlobalState() : nullptr) {
+            const int ww = gsAspect->windowWidth();
+            const int wh = gsAspect->windowHeight();
+            const uint32_t zr = static_cast<uint32_t>((gsAspect->getZrot() % 360 + 360) % 360);
+            if (ww > 0 && wh > 0) {
+                const bool rotSwap = (zr == 90 || zr == 270);
+                const uint32_t effW = rotSwap ? pass.height : pass.width;
+                const uint32_t effH = rotSwap ? pass.width : pass.height;
+                if (effW > uint32_t(ww) + (uint32_t(ww) >> 2) ||
+                    effH > uint32_t(wh) + (uint32_t(wh) >> 2)) {
+                    return;
+                }
+                if (depth_classifier::postRotationAspectMismatch(pass.width, pass.height,
+                                                                 uint32_t(ww), uint32_t(wh), zr) > 0.10f) {
+                    return;
+                }
+            }
         }
         if (pass.width == pass.height && pass.width < 2048) {
             return;

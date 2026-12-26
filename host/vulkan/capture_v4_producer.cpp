@@ -830,16 +830,10 @@ struct CaptureV4Producer::Impl {
 
             VkMemoryRequirements req{};
             dvk->vkGetImageMemoryRequirements(device, importedDepth.images[i], &req);
-            VkMemoryWin32HandlePropertiesKHR whp{
-                VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
-            if (fnGetMemProps(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, dupImg,
-                              &whp) != VK_SUCCESS) {
-                CloseHandle(dupImg);
-                destroyImportedDepth();
-                return false;
-            }
-            const uint32_t mt = findMemType(req.memoryTypeBits & whp.memoryTypeBits,
-                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            // Per Vulkan spec (VUID-vkGetMemoryWin32HandlePropertiesKHR-handleType-00666),
+            // vkGetMemoryWin32HandlePropertiesKHR must NOT be called with OPAQUE_WIN32_BIT.
+            // Use the image's own memoryTypeBits directly for opaque Win32 imports.
+            const uint32_t mt = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt == UINT32_MAX) {
                 CloseHandle(dupImg);
                 destroyImportedDepth();
@@ -988,7 +982,9 @@ struct CaptureV4Producer::Impl {
             if (capture_v4_bridge::isSlotOccupied(static_cast<uint32_t>(i))) continue;
             if (s.publishedPending && s.retiredFence) {
                 const uint64_t completed = s.retiredFence->GetCompletedValue();
-                if (completed == UINT64_MAX || completed < s.pendingRetiredValue) continue;
+                if (completed == UINT64_MAX) continue;
+                // Consumer only sends Ack after GPU copy + retired signal complete.
+                // Clear publishedPending once transport confirmed Ack (isSlotOccupied==false).
                 s.publishedPending = false;
             }
             if (s.hasSubmitFencePending && s.submitFence) {
@@ -999,6 +995,7 @@ struct CaptureV4Producer::Impl {
         }
         return -1;
     }
+
 
     void present(const capture_v4_bridge::PresentColorRequest& req) noexcept {
         if (!capture_v4_bridge::isTransportActive()) {
@@ -1391,11 +1388,8 @@ bool CaptureV4Producer::init() noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
     if (mTornDown) return false;
     if (mInitialized) return true;
-    std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
-    if (!impl || !impl->init()) {
-        return false;
-    }
-    mImpl = std::move(impl);
+    // Defer D3D12 device and pipeline creation until the transport channel is
+    // active and the first frame arrives in onPresent().
     mInitialized = true;
     capture_v4_bridge::registerProducerCallbacks(&CaptureV4Producer::onPresentStatic,
                                                  &CaptureV4Producer::onShutdownStatic, this);
@@ -1422,7 +1416,16 @@ void CaptureV4Producer::teardown() noexcept {
 void CaptureV4Producer::onPresent(const capture_v4_bridge::PresentColorRequest& req) noexcept {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(mMutex);
-    if (!mInitialized || mTornDown || !mImpl) return;
+    if (!mInitialized || mTornDown) return;
+    if (!mImpl) {
+        std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
+        if (!impl || !impl->init()) {
+            GFXSTREAM_WARNING("CaptureV4Producer lazy initialization skipped or unsupported on host GPU.");
+            mTornDown = true;
+            return;
+        }
+        mImpl = std::move(impl);
+    }
     mImpl->present(req);
 #else
     (void)req;
