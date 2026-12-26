@@ -219,6 +219,13 @@ class VkEmulation {
 
     DeviceLostHelper& getDeviceLostHelper();
 
+#ifdef _WIN32
+    static void logWindowsMemory();
+    // Returns true once per burst so callers can add their own diagnostics.
+    bool logMemoryPressure(const char* source, VkResult result, VkDeviceSize size,
+                           uint32_t memoryTypeIndex) const;
+#endif
+
     const gfxstream::host::FeatureSet& getFeatures() const;
 
     gfxstream::host::GlobalState* getGlobalState() const;

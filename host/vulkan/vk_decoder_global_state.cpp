@@ -9030,13 +9030,58 @@ class VkDecoderGlobalState::Impl {
         VulkanDispatch* const mVk;
     };
 
+#ifdef _WIN32
+    void logEmulatedTextureRequirements(VkDevice device) {
+        // Reuse the requirements cached at creation. Some images may still be
+        // unbound, so these are requirements, not allocated or resident bytes.
+        struct Group {
+            uint64_t bytes = 0;
+            uint32_t images = 0;
+        };
+        constexpr auto first = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+        constexpr auto last = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+        Group groups[last - first + 1]{};
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            for (const auto& [image, info] : mImageInfo) {
+                if (info.device != device || !info.compressInfo) continue;
+                const auto format = info.compressInfo->compressedFormat();
+                if (format < first || format > last) continue;
+                auto& group = groups[format - first];
+                group.bytes += info.compressInfo->getMemoryRequirements().size;
+                ++group.images;
+            }
+        }
+        for (int i = first; i <= last; ++i) {
+            const auto& group = groups[i - first];
+            if (!group.images) continue;
+            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64,
+                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes);
+        }
+    }
+#endif
+
     VkResult on_vkAllocateMemory(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                  Boxed<VkDevice> boxed_device, const VkMemoryAllocateInfo* pAllocateInfo,
                                  const VkAllocationCallbacks*, VkDeviceMemory* pMemory) {
         if (!pAllocateInfo) return VK_ERROR_INITIALIZATION_FAILED;
         auto device = unbox_VkDevice(boxed_device);
-        auto vk = dispatch_VkDevice(boxed_device);
+        const VkResult result = allocateMemory(device, dispatch_VkDevice(boxed_device),
+                                               pAllocateInfo, pMemory);
+#ifdef _WIN32
+        // Allocation can fail while preparing the backing, in the driver or while
+        // mapping. Sample after all three paths have released their locks.
+        if (result != VK_SUCCESS &&
+            m_vkEmulation->logMemoryPressure("guest", result, pAllocateInfo->allocationSize,
+                                            pAllocateInfo->memoryTypeIndex)) {
+            logEmulatedTextureRequirements(device);
+        }
+#endif
+        return result;
+    }
 
+    VkResult allocateMemory(VkDevice device, VulkanDispatch* vk,
+                            const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory) {
         // Stage 1: Gather per-call device and imported resource inputs.
         VkMemoryAllocationInputs allocInputs = {
             .pAllocateInfo = pAllocateInfo,
@@ -12464,6 +12509,11 @@ class VkDecoderGlobalState::Impl {
     }
 
     void on_DeviceLost() {
+#ifdef _WIN32
+        // Some drivers report device loss without an earlier allocation failure.
+        // Only sample Windows here. Do not query the lost device or take mMutex.
+        VkEmulation::logWindowsMemory();
+#endif
         m_vkEmulation->getDeviceLostHelper().onDeviceLost();
         GFXSTREAM_FATAL("Encountered device lost.");
     }

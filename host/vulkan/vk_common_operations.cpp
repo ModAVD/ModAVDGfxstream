@@ -49,6 +49,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -2119,6 +2120,73 @@ DebugUtilsHelper& VkEmulation::getDebugUtilsHelper() { return mDebugUtilsHelper;
 
 DeviceLostHelper& VkEmulation::getDeviceLostHelper() { return mDeviceLostHelper; }
 
+#ifdef _WIN32
+void VkEmulation::logWindowsMemory() {
+    PERFORMANCE_INFORMATION perf{};
+    if (GetPerformanceInfo(&perf, sizeof(perf))) {
+        GFXSTREAM_ERROR("Windows memory: commitTotal=%" PRIu64 " commitLimit=%" PRIu64
+                        " physicalAvailable=%" PRIu64,
+                        static_cast<uint64_t>(perf.CommitTotal) * perf.PageSize,
+                        static_cast<uint64_t>(perf.CommitLimit) * perf.PageSize,
+                        static_cast<uint64_t>(perf.PhysicalAvailable) * perf.PageSize);
+    }
+    PROCESS_MEMORY_COUNTERS_EX process{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
+                             sizeof(process))) {
+        GFXSTREAM_ERROR("Windows process: privateBytes=%" PRIu64,
+                        static_cast<uint64_t>(process.PrivateUsage));
+    }
+}
+
+bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDeviceSize size,
+                                    uint32_t memoryTypeIndex) const {
+    if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+        return false;
+    }
+
+    // ANGLE retries an allocation several times in a few milliseconds. Don't query
+    // the driver or walk the decoder's live images on every retry.
+    static std::atomic<uint64_t> nextReport{0};
+    const uint64_t now = GetTickCount64();
+    auto next = nextReport.load(std::memory_order_relaxed);
+    if (now < next || !nextReport.compare_exchange_strong(next, now + 1000,
+                                                          std::memory_order_relaxed)) {
+        return false;
+    }
+
+    GFXSTREAM_ERROR("Vulkan OOM: source=%s result=%d requestBytes=%" PRIu64 " memoryType=%u",
+                    source, static_cast<int>(result), static_cast<uint64_t>(size), memoryTypeIndex);
+    logWindowsMemory();
+
+    // The guest device can be gone by now. The renderer owns a separate instance
+    // and reports the physical heap budgets before guest size limits apply.
+    if (!vk_util::extensionSupported(mDeviceInfo.extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+        return true;
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 props{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+    if (mVulkanApiVersionInUse >= VK_API_VERSION_1_1 &&
+        mDeviceInfo.physdevProps.apiVersion >= VK_API_VERSION_1_1 &&
+        mIvk->vkGetPhysicalDeviceMemoryProperties2) {
+        mIvk->vkGetPhysicalDeviceMemoryProperties2(mPhysicalDevice, &props);
+    } else if (mInstanceSupportsGetPhysicalDeviceProperties2 &&
+               mIvk->vkGetPhysicalDeviceMemoryProperties2KHR) {
+        mIvk->vkGetPhysicalDeviceMemoryProperties2KHR(mPhysicalDevice, &props);
+    } else {
+        return true;
+    }
+    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+        GFXSTREAM_ERROR("Renderer heap=%u flags=0x%x heapBudget=%" PRIu64 " heapUsage=%" PRIu64,
+                        i, props.memoryProperties.memoryHeaps[i].flags,
+                        static_cast<uint64_t>(budget.heapBudget[i]),
+                        static_cast<uint64_t>(budget.heapUsage[i]));
+    }
+    return true;
+}
+#endif
+
 const gfxstream::host::FeatureSet& VkEmulation::getFeatures() const { return mFeatures; }
 
 void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
@@ -2769,6 +2837,10 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
                 "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
                 string_VkResult(allocRes), static_cast<int>(allocRes),
                 static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
+#ifdef _WIN32
+            logMemoryPressure("external", allocRes, allocInfo.allocationSize,
+                              allocInfo.memoryTypeIndex);
+#endif
             break;
         }
 
