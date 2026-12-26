@@ -378,10 +378,10 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
     return result;
 }
 
-void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
-                                                       const VkImageCreateInfo& createInfo) {
+VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+                                                           const VkImageCreateInfo& createInfo) {
     if (!mCompressedMipmaps.empty()) {
-        return;
+        return VK_SUCCESS;
     }
 
     VkImageCreateInfo createInfoCopy = createInfo;
@@ -397,7 +397,16 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
     mCompressedMipmaps.resize(mMipLevels);
     for (uint32_t i = 0; i < mMipLevels; ++i) {
         createInfoCopy.extent = compressedMipmapExtent(i);
-        vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
+        const VkResult result =
+            vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
+        if (result != VK_SUCCESS) {
+            // The failed output is undefined. Keep only successfully created
+            // images so destroy() can release them together with mOutputImage.
+            mCompressedMipmaps.resize(i);
+            GFXSTREAM_ERROR("Failed to create compressed mip %u (format=%d): %d",
+                            i, static_cast<int>(mCompressedFormat), static_cast<int>(result));
+            return result;
+        }
     }
 
     // Compute the memory requirements for all the images (output image + compressed mipmaps)
@@ -431,6 +440,7 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
     }
+    return VK_SUCCESS;
 }
 
 void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {

@@ -82,7 +82,7 @@ class CompressedImageInfo {
     VkImageCreateInfo getOutputCreateInfo(const VkImageCreateInfo& createInfo) const;
 
     // Creates the compressed mipmap images, that is the VkImages holding the compressed data
-    void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+    VkResult createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
 
     // MAS local (ModAVD/ModAVD#254): counts this image in the ASTC / BC3 statistics until it is
     // destroyed, and logs the first image of each (format, type, reason). Call once, for an image

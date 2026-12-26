@@ -3856,6 +3856,9 @@ class VkDecoderGlobalState::Impl {
             if (canAddSnapshotTransferUsageLocked(*deviceInfo, &decompInfo)) {
                 decompInfo = withSnapshotTransferUsage(pool, decompInfo);
             }
+            // Do not expose the native query's smaller requirements if creating
+            // any of the temporary images fails.
+            pMemoryRequirements->memoryRequirements = {};
             VkImage tempImage;
             VkResult createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
             if (createRes != VK_SUCCESS) {
@@ -3868,7 +3871,10 @@ class VkDecoderGlobalState::Impl {
             }
 
             cmpInfo.setOutputImage(tempImage);
-            cmpInfo.createCompressedMipmapImages(vk, decompInfo);
+            if (cmpInfo.createCompressedMipmapImages(vk, decompInfo) != VK_SUCCESS) {
+                cmpInfo.destroy(vk);
+                return;
+            }
         }
 
         pMemoryRequirements->memoryRequirements = cmpInfo.getMemoryRequirements();
@@ -4253,7 +4259,12 @@ class VkDecoderGlobalState::Impl {
 
         if (needDecompression) {
             cmpInfo->setOutputImage(*pImage);
-            cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            createRes = cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
+            if (createRes != VK_SUCCESS) {
+                cmpInfo->destroy(vk);
+                *pImage = VK_NULL_HANDLE;
+                return createRes;
+            }
             cmpInfo->countInAstcBc3Stats(vk);
 
             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
@@ -9037,6 +9048,8 @@ class VkDecoderGlobalState::Impl {
         struct Group {
             uint64_t bytes = 0;
             uint32_t images = 0;
+            uint32_t bound = 0;
+            uint64_t exactBytes = 0;
         };
         constexpr auto first = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
         constexpr auto last = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
@@ -9048,15 +9061,30 @@ class VkDecoderGlobalState::Impl {
                 const auto format = info.compressInfo->compressedFormat();
                 if (format < first || format > last) continue;
                 auto& group = groups[format - first];
-                group.bytes += info.compressInfo->getMemoryRequirements().size;
+                const auto required = info.compressInfo->getMemoryRequirements().size;
+                group.bytes += required;
                 ++group.images;
+
+                const auto* memory = gfxstream::base::find(mMemoryInfo, info.getBoundMemory());
+                if (!memory || memory->device != device) continue;
+                ++group.bound;
+                // Only attribute an exact-size allocation with one tracked image
+                // and no tracked buffers. Never charge a shared block per image.
+                if (!info.memoryOffset && memory->size == required &&
+                    memory->bufferMemoryRanges.empty() &&
+                    memory->optimalImageMemoryRanges.size() == 1 &&
+                    memory->optimalImageMemoryRanges.count(image)) {
+                    group.exactBytes += memory->size;
+                }
             }
         }
         for (int i = first; i <= last; ++i) {
             const auto& group = groups[i - first];
             if (!group.images) continue;
-            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64,
-                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes);
+            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64
+                            " bound=%u exactAllocationBytes=%" PRIu64,
+                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes,
+                            group.bound, group.exactBytes);
         }
     }
 #endif
