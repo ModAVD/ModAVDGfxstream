@@ -413,6 +413,17 @@ void VirtioGpuResource::AttachIov(struct iovec* iov, uint32_t num_iovs) {
         mIovs.push_back(iov[i]);
     }
 
+#ifdef _WIN32
+    constexpr uint32_t kScanout = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW |
+                                  VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED;
+    if (linearSize >= (1u << 20) && mLinear.capacity() == 0 &&
+        mResourceType == VirtioGpuResourceType::COLOR_BUFFER && mCreateArgs &&
+        mCreateArgs->format == VIRGL_FORMAT_R8G8B8A8_UNORM && mCreateArgs->bind == kScanout) {
+        // Keep the allocation point, but do not touch an unused CPU shadow.
+        mLinear.reserve(linearSize);
+        return;
+    }
+#endif
     if (linearSize > 0) {
         mLinear.resize(linearSize, 0);
     }
@@ -774,6 +785,20 @@ int VirtioGpuResource::WriteToBufferFromLinear(uint64_t offset, stream_renderer_
     return 0;
 }
 
+// The logical length is the sum of the attached segments. Vector capacity can
+// exceed this length and must never be used as the bounds of a transfer.
+static bool MaterializeReservedLinear(std::vector<char>& linear,
+                                      const std::vector<struct iovec>& iovs) {
+    size_t bytes = 0;
+    for (const auto& v : iovs) {
+        if (!SafeAddSizeT(bytes, v.iov_len, &bytes) || bytes > linear.capacity()) {
+            return false;
+        }
+    }
+    linear.resize(bytes, 0);
+    return true;
+}
+
 int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_renderer_box* box) {
     if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER) {
         GFXSTREAM_ERROR("Failed to transfer: resource %d is not COLOR_BUFFER.", mId);
@@ -795,6 +820,7 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
     const size_t requiredSize = GetTransferSize(mCreateArgs->format, mCreateArgs->width,
                                                 mCreateArgs->height, 0, 0,
                                                 mCreateArgs->width, mCreateArgs->height);
+    if (mLinear.empty() && !MaterializeReservedLinear(mLinear, mIovs)) return -EINVAL;
     if (requiredSize == 0 || mLinear.size() < requiredSize) {
         GFXSTREAM_ERROR("mLinear is too small! size: %zu, required: %zu", mLinear.size(),
                         requiredSize);
@@ -900,6 +926,7 @@ int VirtioGpuResource::TransferWithIov(uint64_t offset, const stream_renderer_bo
         return -EINVAL;
     }
 
+    if (mLinear.empty() && !MaterializeReservedLinear(mLinear, mIovs)) return -EINVAL;
     if (start > mLinear.size() || length > mLinear.size() - start) {
         GFXSTREAM_ERROR("failed to transfer: start + length overflows!");
         return -EINVAL;
