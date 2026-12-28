@@ -15064,6 +15064,7 @@ class VkDecoderGlobalState::Impl {
                          const VkClearAttachment* pAttachments) {
 #ifdef _WIN32
         if (!attachmentCount || !pAttachments) return;
+        if (!capture_v4_bridge::isTransportActive()) return;
         std::lock_guard<std::mutex> lock(mMutex);
         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
         if (!cbi || !cbi->activeDepthPass.active) return;
@@ -15082,6 +15083,7 @@ class VkDecoderGlobalState::Impl {
 
     void trackDepthNextSubpass(VkCommandBuffer cmd) {
 #ifdef _WIN32
+        if (!capture_v4_bridge::isTransportActive()) return;
         std::lock_guard<std::mutex> lock(mMutex);
         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
         if (!cbi || !cbi->activeDepthPass.active || cbi->activeDepthPass.dynamic) return;
@@ -15102,6 +15104,7 @@ class VkDecoderGlobalState::Impl {
 
     void trackDepthDynamic(VkCommandBuffer cmd, uint32_t field, uint32_t value) {
 #ifdef _WIN32
+        if (!capture_v4_bridge::isTransportActive()) return;
         std::lock_guard<std::mutex> lock(mMutex);
         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
         if (!cbi) return;
@@ -15121,6 +15124,7 @@ class VkDecoderGlobalState::Impl {
 
     void finishDepthCapture(VkCommandBuffer cmd, bool dynamic) {
 #ifdef _WIN32
+        if (!capture_v4_bridge::isTransportActive()) return;
         std::lock_guard<std::mutex> lock(mMutex);
         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
         if (!cbi) return;

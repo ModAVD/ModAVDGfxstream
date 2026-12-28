@@ -1418,12 +1418,19 @@ void CaptureV4Producer::onPresent(const capture_v4_bridge::PresentColorRequest& 
     std::lock_guard<std::mutex> lock(mMutex);
     if (!mInitialized || mTornDown) return;
     if (!mImpl) {
+        constexpr uint32_t kMaxInitAttempts = 3;
+        constexpr uint64_t kInitRetryDelayNs = 5000000000ULL;  // 5 s
+        const uint64_t nowNs = capture_v4_bridge::currentSteadyNs();
+        if (mInitFailures >= kMaxInitAttempts || nowNs < mRetryInitAtNs) return;
         std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
         if (!impl || !impl->init()) {
-            GFXSTREAM_WARNING("CaptureV4Producer lazy initialization skipped or unsupported on host GPU.");
-            mTornDown = true;
+            ++mInitFailures;
+            mRetryInitAtNs = nowNs + kInitRetryDelayNs;
+            GFXSTREAM_WARNING("CaptureV4Producer initialization failed (attempt %u of %u).",
+                              mInitFailures, kMaxInitAttempts);
             return;
         }
+        mInitFailures = 0;
         mImpl = std::move(impl);
     }
     mImpl->present(req);

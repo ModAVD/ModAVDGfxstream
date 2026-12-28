@@ -41,6 +41,9 @@ class CaptureV4Producer {
     std::mutex mMutex;
     bool mInitialized = false;
     bool mTornDown = false;
+    // Creating the D3D12 device can fail for a moment, e.g. during a driver reset.
+    uint32_t mInitFailures = 0;
+    uint64_t mRetryInitAtNs = 0;
 };
 
 }  // namespace gfxstream::host::vk
