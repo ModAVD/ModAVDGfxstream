@@ -626,6 +626,9 @@ bool VirtioGpuResource::ReadWholeColorBufferToIov(uint64_t offset, const stream_
 
     FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, box.w, box.h, *format,
                                           iovs[0].iov_base, size);
+    if (capture_v4_bridge::isTransportActive() && box.w >= 320 && box.h >= 180) {
+        FrameBuffer::getFB()->notifyCaptureV4Scanout(mCreateArgs->handle);
+    }
     mLinearMissedRead = true;
     return true;
 }
