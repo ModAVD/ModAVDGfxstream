@@ -33,16 +33,19 @@ namespace vk {
 
 // Values of ANDROID_EMU_VK_ASTC_BC3 (read once at startup, VkEmulation::initFeatures):
 enum class AstcBc3Mode {
-    // 0, or unset: keep the original RGBA8 path.
+    // 0: keep the original RGBA8 path.
     Off = 0,
     // 2, opt-in: transcode only eligible ordinary 2D color textures.
     ColorOnly = 2,
-    // 3, opt-in: transcode the same images to BC7, and also UNORM ones with large blocks.
+    // 3, the default: transcode the same images to BC7, and also UNORM ones with large blocks,
+    // and ones with views in both.
     Bc7 = 3,
 };
 
 // The mode when ANDROID_EMU_VK_ASTC_BC3 is unset or empty.
-constexpr AstcBc3Mode kAstcBc3DefaultMode = AstcBc3Mode::Off;
+// Off costs 4 bytes per texel. Games with many ASTC textures fill the memory of 6 and 8 GB GPUs
+// that way and the emulator goes down with the device (ModAVD/ModAVD#921).
+constexpr AstcBc3Mode kAstcBc3DefaultMode = AstcBc3Mode::Bc7;
 
 // Where the requested mode came from; the startup line says it (problem reports go by it).
 enum class AstcBc3ModeSource {
@@ -80,7 +83,7 @@ AstcBc3Mode resolveAstcBc3Mode(const AstcBc3Setting& setting, bool gpuAstcEmulat
                                std::string* blocker, bool* hostRefused);
 
 // The one startup line that says which mode is used and where it came from, for example
-//   MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from the default
+//   MAS: GPU ASTC emulation, ASTC BC3 mode 0 (off), from ANDROID_EMU_VK_ASTC_BC3=0
 // `used` is the mode after the checks; `blocker` is why setting.mode was not used ("" if it was).
 std::string astcBc3ModeLine(const AstcBc3Setting& setting, AstcBc3Mode used,
                             const std::string& blocker);

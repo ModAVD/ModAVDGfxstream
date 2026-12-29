@@ -42,10 +42,10 @@ class CompressedImageInfo {
     static VkFormat getOutputFormat(VkFormat compFmt, AstcOutput astcOutput);
 
     // The same, where there is no image to ask: format queries and render pass attachments.
-    // Use the ordinary decoded format; queries may also intersect the opt-in BC paths.
+    // Use the ordinary decoded format; queries also intersect the BC paths.
     static VkFormat getOutputFormatWithoutImage(VkFormat compFmt);
 
-    // With ANDROID_EMU_VK_ASTC_BC3=2 or 3 an image of an ASTC format is stored as BC3 / BC7 or as
+    // In the modes 2 and 3 (the default) an image of an ASTC format is stored as BC3 / BC7 or as
     // RGBA8 depending on the image, so format queries have to report only what both support.
     // Returns the other format to intersect with (the BC one), or VK_FORMAT_UNDEFINED when
     // getOutputFormatWithoutImage() is the only possible output format.

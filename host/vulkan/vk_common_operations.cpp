@@ -1929,7 +1929,7 @@ void VkEmulation::initFeatures(Features features) {
     mUseDeferredCommands = features.deferredCommands;
     mUseCreateResourcesWithRequirements = features.createResourceWithRequirements;
     mGuestRenderDoc = std::move(features.guestRenderDoc);
-    // Opt-in safe ASTC-to-BC3 / BC7 modes. Unset, 0, or invalid selections use the original RGBA8
+    // ASTC-to-BC3 / BC7 modes. Unset is mode 3 (BC7); 0 or invalid selections use the original RGBA8
     // path. Modes 2 and 3 require GPU emulation, no snapshots, host formats/subgroups, and a
     // working compute pipeline before reporting that BC3 / BC7 is possible to the guest.
     {

@@ -91,7 +91,7 @@ AstcBc3ImageDesc colourTexture(VkFormat format, uint32_t w = 1024, uint32_t h = 
     return d;
 }
 
-TEST(AstcBc3Policy, FormatsAndDefaultAreConservative) {
+TEST(AstcBc3Policy, FormatsAndDefault) {
     for (const auto& f : allAstcFormats()) {
         EXPECT_TRUE(isAstcLdrUnorm(f.unorm));
         EXPECT_FALSE(isAstcLdrSrgb(f.unorm));
@@ -106,7 +106,8 @@ TEST(AstcBc3Policy, FormatsAndDefaultAreConservative) {
         EXPECT_EQ(astcOutputFormat(f.srgb, AstcOutput::Bc3), VK_FORMAT_BC3_SRGB_BLOCK);
         EXPECT_EQ(astcOutputFormat(f.srgb, AstcOutput::Bc7), VK_FORMAT_BC7_SRGB_BLOCK);
         const auto color = colourTexture(f.srgb);
-        EXPECT_FALSE(decideAstcBc3(kAstcBc3DefaultMode, color).transcoded());
+        EXPECT_EQ(decideAstcBc3(kAstcBc3DefaultMode, color).output, AstcOutput::Bc7);
+        EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::Off, color).transcoded());
         EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, color).output, AstcOutput::Bc3);
         const auto data = decideAstcBc3(AstcBc3Mode::ColorOnly, colourTexture(f.unorm));
         EXPECT_FALSE(data.transcoded());
@@ -149,9 +150,9 @@ TEST(AstcBc3Policy, Bc7ModeAlsoTakesUnormWithLargeBlocks) {
 }
 
 TEST(AstcBc3Policy, OnlyZeroTwoAndThreeAreValidExplicitModes) {
-    const auto off = astcBc3SettingFromEnv("");
-    EXPECT_EQ(off.mode, AstcBc3Mode::Off);
-    EXPECT_EQ(off.source, AstcBc3ModeSource::Default);
+    const auto unset = astcBc3SettingFromEnv("");
+    EXPECT_EQ(unset.mode, AstcBc3Mode::Bc7);
+    EXPECT_EQ(unset.source, AstcBc3ModeSource::Default);
     EXPECT_EQ(astcBc3SettingFromEnv("0").source, AstcBc3ModeSource::Env);
     EXPECT_EQ(astcBc3SettingFromEnv("0").mode, AstcBc3Mode::Off);
     EXPECT_EQ(astcBc3SettingFromEnv("2").mode, AstcBc3Mode::ColorOnly);
@@ -441,7 +442,7 @@ TEST(AstcBc3Policy, Bc7ModeOnlyRunsWithSubgroupsOf16To64Lanes) {
     }
 }
 
-TEST(AstcBc3Policy, OptInRequiresGpuNoSnapshotsAndSuccessfulHostProbe) {
+TEST(AstcBc3Policy, RequiresGpuNoSnapshotsAndSuccessfulHostProbe) {
     std::string blocker;
     bool refused = false;
     bool probeSucceeded = true;
@@ -454,8 +455,10 @@ TEST(AstcBc3Policy, OptInRequiresGpuNoSnapshotsAndSuccessfulHostProbe) {
         return resolveAstcBc3Mode(astcBc3SettingFromEnv(value), gpu, snapshots, host,
                                  &blocker, &refused);
     };
-    EXPECT_EQ(decide("", true, false), AstcBc3Mode::Off);
+    EXPECT_EQ(decide("0", true, false), AstcBc3Mode::Off);
     EXPECT_EQ(decide("1", true, false), AstcBc3Mode::Off);
+    EXPECT_EQ(decide("", false, false), AstcBc3Mode::Off);
+    EXPECT_EQ(decide("", true, true), AstcBc3Mode::Off);
     EXPECT_EQ(decide("2", false, false), AstcBc3Mode::Off);
     EXPECT_EQ(decide("2", true, true), AstcBc3Mode::Off);
     EXPECT_EQ(calls, 0);
@@ -469,15 +472,18 @@ TEST(AstcBc3Policy, OptInRequiresGpuNoSnapshotsAndSuccessfulHostProbe) {
     EXPECT_TRUE(refused);
     EXPECT_NE(blocker.find("compute pipeline"), std::string::npos);
     EXPECT_EQ(calls, 2);
-    // Mode 3 falls back to RGBA8 for the same reasons, never to mode 2.
+    // Mode 3 and the default fall back to RGBA8 for the same reasons, never to mode 2.
+    EXPECT_EQ(decide("", true, false), AstcBc3Mode::Off);
+    EXPECT_TRUE(refused);
     EXPECT_EQ(decide("3", true, false), AstcBc3Mode::Off);
     EXPECT_TRUE(refused);
-    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(calls, 4);
     probeSucceeded = true;
     EXPECT_EQ(decide("3", false, false), AstcBc3Mode::Off);
     EXPECT_EQ(decide("3", true, true), AstcBc3Mode::Off);
-    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(calls, 4);
     EXPECT_EQ(decide("3", true, false), AstcBc3Mode::Bc7);
+    EXPECT_EQ(decide("", true, false), AstcBc3Mode::Bc7);
     EXPECT_EQ(blocker, "");
 }
 
