@@ -197,10 +197,13 @@ TEST_P(AstcBc3ImageRules, RequireOrdinary2DSingleLayerSampledImages) {
     image.arrayLayers = 6;
     image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     noBc3(image, AstcBc3Reason::MultiLayer);
-    for (auto flags : {VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-                       VK_IMAGE_CREATE_SPARSE_BINDING_BIT}) {
+    for (auto flags :
+         {VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT}) {
         image = good;
         image.flags = flags;
+        noBc3(image, AstcBc3Reason::Flags);
+        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         noBc3(image, AstcBc3Reason::Flags);
     }
     for (auto usage : {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
@@ -495,9 +498,69 @@ TEST_P(AstcBc3ImageRules, CreateInfoChainNotAssumedOrdinary) {
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
     };
-    EXPECT_EQ(decideAstcBc3(mode, astcBc3ImageDesc(create)).reason, AstcBc3Reason::CreateChain);
+    auto decide = [&, mode = mode] { return decideAstcBc3(mode, astcBc3ImageDesc(create)); };
+    // An empty list says nothing.
+    EXPECT_TRUE(decide().transcoded());
+    // Formats that the BC image has no view for, alone and next to a good one.
+    for (auto bad : {VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
+                     VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK, VK_FORMAT_UNDEFINED}) {
+        const VkFormat formats[] = {format, bad};
+        list.viewFormatCount = 2;
+        list.pViewFormats = formats;
+        EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain) << bad;
+    }
+    // Anything else in the chain, also behind a good list.
+    VkExternalMemoryImageCreateInfo external = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+    };
+    list.viewFormatCount = 1;
+    list.pViewFormats = &create.format;
+    EXPECT_TRUE(decide().transcoded());
+    list.pNext = &external;
+    EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain);
+    create.pNext = &external;
+    EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain);
     create.pNext = nullptr;
-    EXPECT_TRUE(decideAstcBc3(mode, astcBc3ImageDesc(create)).transcoded());
+    EXPECT_TRUE(decide().transcoded());
+}
+
+// What ANGLE creates for the ASTC textures of a GLES game.
+TEST(AstcBc3Policy, OnlyBc7ModeTakesImagesWithUnormAndSrgbViews) {
+    for (const auto& f : allAstcFormats()) {
+        for (auto format : {f.unorm, f.srgb}) {
+            const VkFormat views[] = {format, format == f.unorm ? f.srgb : f.unorm};
+            const VkImageFormatListCreateInfo list = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                .viewFormatCount = 2,
+                .pViewFormats = views,
+            };
+            const VkImageCreateInfo create = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .pNext = &list,
+                .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = format,
+                .extent = {2048, 2048, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            };
+            const AstcBc3ImageDesc image = astcBc3ImageDesc(create);
+            EXPECT_FALSE(image.hasCreateChain);
+            const auto bc7 = decideAstcBc3(AstcBc3Mode::Bc7, image);
+            EXPECT_EQ(bc7.transcoded(), astcBc3PossibleForFormat(AstcBc3Mode::Bc7, format));
+            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).transcoded());
+            // Both views have the storage of the image: all BC7 or all RGBA8.
+            for (auto view : views) {
+                const VkFormat stored = astcOutputFormat(view, bc7.output);
+                EXPECT_EQ(stored == VK_FORMAT_BC7_UNORM_BLOCK || stored == VK_FORMAT_BC7_SRGB_BLOCK,
+                          bc7.transcoded());
+            }
+        }
+    }
 }
 
 TEST_P(AstcBc3ImageRules, OutsideHostImageLimitsStaysOnRgba8) {

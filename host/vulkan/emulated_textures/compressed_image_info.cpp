@@ -358,6 +358,12 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
     const VkImageCreateInfo& createInfo) const {
     VkImageCreateInfo result = createInfo;
     result.format = mOutputFormat;
+    if (mAstcBc3.transcoded()) {
+        // All there can be is a list of ASTC formats, see decideAstcBc3(). It would be wrong for
+        // the BC image and for the compressed mipmaps, whose views have other formats. Without a
+        // list, all compatible formats are allowed.
+        result.pNext = nullptr;
+    }
 
     result.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                     // Needed for ASTC->BC3 / BC7 transcoding so that we can create a BC image with

@@ -97,7 +97,8 @@ enum class AstcBc3Reason {
     UnormSmallBlock,  // mode 3: the same with small blocks, which are used for precise data
     NotImage2D,   // 1D or 3D image
     MultiLayer,   // more than one array layer (cube maps too)
-    Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
+    Flags,        // create flags (CUBE_COMPATIBLE, sparse, ...), but see decideAstcBc3() for
+                  // MUTABLE_FORMAT
     CreateChain,  // images with additional create requirements in pNext
     Usage,        // not sampled, or used for something other than sampling or transfers
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
@@ -118,6 +119,8 @@ struct AstcBc3ImageDesc {
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     VkImageUsageFlags usage = 0;
     VkImageCreateFlags flags = 0;
+    // Something in pNext other than a format list with only the UNORM and SRGB formats of the
+    // image's block size.
     bool hasCreateChain = false;
 };
 
@@ -143,9 +146,12 @@ struct AstcBc3Decision {
 };
 
 // Modes 2 and 3 accept only optimal 2D, single-layer, single-sample, sampled images
-// without mutable-format, cube, sparse or chained creation requirements, of the formats
+// without cube, sparse or chained creation requirements, of the formats
 // that astcBc3PossibleForFormat() allows. Transfer
 // usages may be present. The shader clamps partial blocks to the mip dimensions.
+// Mode 3 also accepts MUTABLE_FORMAT. ANGLE sets it on every ASTC texture, so that GLES games
+// can switch between UNORM and SRGB views. These are the only LDR formats that are compatible
+// with an ASTC format, and BC7 has both. Mode 2 cannot: a UNORM view has no BC3 format here.
 // The bounded host check reuses startup properties, not another host query per image.
 // `hasDispatchBase` is about the VkDevice of the image, which can have a lower version than ours.
 AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,

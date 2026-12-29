@@ -147,6 +147,19 @@ std::vector<VkFormat> astcBc3OutputFormats(AstcBc3Mode mode) {
     return {};
 }
 
+// Whether the formats that the guest lists for views are only the UNORM and SRGB formats with
+// the block size of `format`.
+static bool listsOnlyAstcVariants(const VkImageFormatListCreateInfo& list, VkFormat format) {
+    const VkExtent2D block = astcBlockExtent(format);
+    for (uint32_t i = 0; i < list.viewFormatCount; ++i) {
+        const VkExtent2D view = astcBlockExtent(list.pViewFormats[i]);
+        if (view.width == 0 || view.width != block.width || view.height != block.height) {
+            return false;
+        }
+    }
+    return true;
+}
+
 AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
     AstcBc3ImageDesc desc;
     desc.format = createInfo.format;
@@ -158,7 +171,14 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
     desc.tiling = createInfo.tiling;
     desc.usage = createInfo.usage;
     desc.flags = createInfo.flags;
-    desc.hasCreateChain = createInfo.pNext != nullptr;
+    for (auto* s = static_cast<const VkBaseInStructure*>(createInfo.pNext); s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO ||
+            !listsOnlyAstcVariants(*reinterpret_cast<const VkImageFormatListCreateInfo*>(s),
+                                   createInfo.format)) {
+            desc.hasCreateChain = true;
+            break;
+        }
+    }
     return desc;
 }
 
@@ -177,7 +197,9 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
     // The compressed image's decompression storage view is one compatible 2D layer.
     if (image.imageType != VK_IMAGE_TYPE_2D) return keepRgba8(AstcBc3Reason::NotImage2D);
     if (image.arrayLayers != 1) return keepRgba8(AstcBc3Reason::MultiLayer);
-    if (image.flags != 0) return keepRgba8(AstcBc3Reason::Flags);
+    const VkImageCreateFlags allowedFlags =
+        mode == AstcBc3Mode::Bc7 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+    if (image.flags & ~allowedFlags) return keepRgba8(AstcBc3Reason::Flags);
     if (image.hasCreateChain) return keepRgba8(AstcBc3Reason::CreateChain);
     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
