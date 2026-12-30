@@ -950,9 +950,12 @@ void CompressedImageInfo::decompress(VulkanDispatch* vk, VkCommandBuffer command
         if (isAstc() && writesBcBlocks(mAstcDecoder)) {
             // These shaders need the size of the mip level. Push constants would be simpler, but they
             // are the guest's, which may have set them already and dispatch after this barrier.
-            vk->vkCmdDispatchBase(commandBuffer, 0, 0,
-                                  astcBc3BaseGroupZ(extent.width, extent.height, mBlock),
-                                  ceil_div(extent.width, 8), ceil_div(extent.height, 8), 1);
+            const uint32_t baseZ = astcBc3BaseGroupZ(extent.width, extent.height, mBlock);
+            forEachAstcBcTile(extent.width, extent.height,
+                              [&](uint32_t x, uint32_t y, uint32_t countX, uint32_t countY) {
+                                  vk->vkCmdDispatchBase(commandBuffer, x, y, baseZ, countX, countY,
+                                                        1);
+                              });
             continue;
         }
         uint32_t dispatchZ = (mImageType != VK_IMAGE_TYPE_3D) ? layerCount : extent.depth;

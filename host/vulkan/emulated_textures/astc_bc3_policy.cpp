@@ -191,8 +191,7 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
     if (mode == AstcBc3Mode::Off) return keepRgba8(AstcBc3Reason::ModeOff);
     // UNORM can contain independent data channels (normals or masks) that BC3 loses.
     if (!astcBc3PossibleForFormat(mode, image.format)) {
-        return keepRgba8(mode == AstcBc3Mode::Bc7 ? AstcBc3Reason::UnormSmallBlock
-                                                  : AstcBc3Reason::UnormFormat);
+        return keepRgba8(AstcBc3Reason::UnormFormat);
     }
     // The compressed image's decompression storage view is one compatible 2D layer.
     if (image.imageType != VK_IMAGE_TYPE_2D) return keepRgba8(AstcBc3Reason::NotImage2D);
@@ -231,11 +230,8 @@ bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format) {
             return false;
         case AstcBc3Mode::ColorOnly:
             return isAstcLdrSrgb(format);
-        case AstcBc3Mode::Bc7: {
-            // Every ASTC block has 128 bits, so its area gives the bits per texel.
-            const VkExtent2D block = astcBlockExtent(format);
-            return isAstcLdrSrgb(format) || block.width * block.height >= 6 * 6;
-        }
+        case AstcBc3Mode::Bc7:
+            return isAstcLdr(format);
     }
     return false;
 }
@@ -251,8 +247,7 @@ const char* string_AstcBc3Mode(AstcBc3Mode mode) {
         case AstcBc3Mode::ColorOnly:
             return "2 (only SRGB colour textures that are safe as BC3, the rest RGBA8)";
         case AstcBc3Mode::Bc7:
-            return "3 (SRGB colour textures and UNORM ones with blocks of 6x6 / 8x5 and larger as "
-                   "BC7, the rest RGBA8)";
+            return "3 (SRGB and UNORM textures as BC7, the rest RGBA8)";
     }
     return "unknown";
 }
@@ -266,11 +261,9 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
         case AstcBc3Reason::Transcoded:
             return "SRGB colour texture, 2D, one layer, plain sampled";
         case AstcBc3Reason::TranscodedUnorm:
-            return "UNORM with large blocks, 2D, one layer, plain sampled";
+            return "UNORM, 2D, one layer, plain sampled";
         case AstcBc3Reason::UnormFormat:
             return "UNORM, may hold data";
-        case AstcBc3Reason::UnormSmallBlock:
-            return "UNORM with small blocks, may hold precise data";
         case AstcBc3Reason::NotImage2D:
             return "1D or 3D image";
         case AstcBc3Reason::MultiLayer:
@@ -288,7 +281,7 @@ const char* string_AstcBc3Reason(AstcBc3Reason reason) {
         case AstcBc3Reason::NoDispatchBase:
             return "the device has no vkCmdDispatchBase";
         case AstcBc3Reason::TooLarge:
-            return "more than 4096x4096 texels, would take too long as BC7";
+            return "more than 8192x8192 texels, would take too long as BC7";
         case AstcBc3Reason::HostImageLimits:
             return "outside the host BC image limits";
     }

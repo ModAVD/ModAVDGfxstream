@@ -22,6 +22,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -37,8 +38,8 @@ enum class AstcBc3Mode {
     Off = 0,
     // 2, opt-in: transcode only eligible ordinary 2D color textures.
     ColorOnly = 2,
-    // 3, the default: transcode the same images to BC7, and also UNORM ones with large blocks,
-    // and ones with views in both.
+    // 3, the default: transcode the same images to BC7, and also UNORM ones, and ones with views in
+    // both.
     Bc7 = 3,
 };
 
@@ -97,7 +98,6 @@ enum class AstcBc3Reason {
     TranscodedUnorm,  // mode 3 only
     // modes 2 and 3, kept RGBA8 because of:
     UnormFormat,  // mode 2: ASTC *_UNORM_BLOCK: may hold data (normals, masks, weights, indices)
-    UnormSmallBlock,  // mode 3: the same with small blocks, which are used for precise data
     NotImage2D,   // 1D or 3D image
     MultiLayer,   // more than one array layer (cube maps too)
     Flags,        // create flags (CUBE_COMPATIBLE, sparse, ...), but see decideAstcBc3() for
@@ -107,7 +107,7 @@ enum class AstcBc3Reason {
     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
     Samples,
     NoDispatchBase,  // the guest's VkDevice has no vkCmdDispatchBase (below Vulkan 1.1)
-    TooLarge,  // mode 3: more than kAstcBc7MaxTexels
+    TooLarge,         // mode 3: more than kAstcBc7MaxTexels
     HostImageLimits,      // more than one sample
 };
 
@@ -135,11 +135,31 @@ enum class AstcOutput { Rgba8, Bc3, Bc7 };
 // What the images that `mode` transcodes are stored as, Rgba8 for Off.
 AstcOutput astcBc3ModeOutput(AstcBc3Mode mode);
 
-// Mode 3 keeps larger images as RGBA8. A mip level is transcoded in one dispatch, and how long that
-// takes depends on the number of texels, whatever the shape. BC7 takes about 3 times as long as
-// RGBA8, so up to this size an image keeps the GPU busy for less time than an 8192x8192 one does as
-// RGBA8. Windows resets a GPU that doesn't respond for 2 s, which matters for slow ones.
-constexpr uint64_t kAstcBc7MaxTexels = 4096 * 4096;
+// Mode 3 keeps larger images as RGBA8. How long transcoding takes depends on the number of texels,
+// whatever the shape, and BC7 takes about 3 times as long as RGBA8. Windows resets a GPU that
+// doesn't respond for 2 s, which matters for slow ones.
+constexpr uint64_t kAstcBc7MaxTexels = 8192 * 8192;
+
+// The BC3 and BC7 shaders work through a mip level in tiles of at most this many texels in each
+// direction, with one dispatch per tile. GPUs can switch to other work between two dispatches, but
+// not all of them can do it within one. A multiple of the 8 texels of a work group.
+constexpr uint32_t kAstcBcTileSize = 2048;
+
+// Calls dispatch with the base work group (x, y) and the number of work groups (x, y) of every
+// tile of a mip level of width x height texels.
+template <class Dispatch>
+void forEachAstcBcTile(uint32_t width, uint32_t height, Dispatch&& dispatch) {
+    constexpr uint32_t kGroupSize = 8;
+    constexpr uint32_t kTileGroups = kAstcBcTileSize / kGroupSize;
+    static_assert(kAstcBcTileSize % kGroupSize == 0);
+    const uint32_t groupsX = (width + kGroupSize - 1) / kGroupSize;
+    const uint32_t groupsY = (height + kGroupSize - 1) / kGroupSize;
+    for (uint32_t y = 0; y < groupsY; y += kTileGroups) {
+        for (uint32_t x = 0; x < groupsX; x += kTileGroups) {
+            dispatch(x, y, std::min(kTileGroups, groupsX - x), std::min(kTileGroups, groupsY - y));
+        }
+    }
+}
 
 struct AstcBc3Decision {
     AstcOutput output = AstcOutput::Rgba8;
@@ -165,9 +185,10 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
 // image; an image of such a format can get BC3 / BC7 or RGBA8, so they have to report
 // what both support.
 //   - ColorOnly: the SRGB formats.
-//   - Bc7: also the UNORM formats that have at most 3.56 bits per texel (6x6 and 8x5 blocks and
-//     larger ones). What BC7 loses at 8 bits per texel is small next to what ASTC lost already.
-//     The formats with smaller blocks are the ones that are chosen for precise data.
+//   - Bc7: also the UNORM formats, whatever the block size. What BC7 loses hardly depends on it:
+//     about 0.2 degrees on average for normal maps, from 4x4 to 6x6. A 5x5 image is about as close
+//     to the original after BC7 as a 6x6 one is before it. RGBA8 takes 4 times the memory, and
+//     games fill the GPU's with 5x5 UNORM atlases (ModAVD/ModAVD#1066).
 bool astcBc3PossibleForFormat(AstcBc3Mode mode, VkFormat format);
 
 // ASTC LDR formats (the ones the emulation handles).

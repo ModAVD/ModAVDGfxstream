@@ -153,8 +153,6 @@ class AstcBc3Stats {
                 return "bc7Unorm";
             case AstcBc3Reason::UnormFormat:
                 return "unorm";
-            case AstcBc3Reason::UnormSmallBlock:
-                return "unormSmallBlock";
             case AstcBc3Reason::NotImage2D:
                 return "not2d";
             case AstcBc3Reason::MultiLayer:

@@ -127,26 +127,28 @@ TEST(AstcBc3Policy, FormatsAndDefault) {
     }
 }
 
-TEST(AstcBc3Policy, Bc7ModeAlsoTakesUnormWithLargeBlocks) {
+TEST(AstcBc3Policy, Bc7ModeAlsoTakesUnormOfEveryBlockSize) {
     for (const auto& f : allAstcFormats()) {
         const auto color = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(f.srgb));
         EXPECT_EQ(color.output, AstcOutput::Bc7);
         EXPECT_EQ(color.reason, AstcBc3Reason::Transcoded);
         EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f.srgb));
 
-        // 128 bits per block: 3.56 bits per texel for 6x6, 4.27 for 6x5.
-        const bool isLarge = 128.0 / (f.w * f.h) < 3.6;
-        const bool isSmallFormat = f.unorm == VK_FORMAT_ASTC_4x4_UNORM_BLOCK ||
-                                   f.unorm == VK_FORMAT_ASTC_5x4_UNORM_BLOCK ||
-                                   f.unorm == VK_FORMAT_ASTC_5x5_UNORM_BLOCK ||
-                                   f.unorm == VK_FORMAT_ASTC_6x5_UNORM_BLOCK;
-        EXPECT_EQ(isLarge, !isSmallFormat) << f.w << "x" << f.h;
         const auto data = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(f.unorm));
-        EXPECT_EQ(data.output, isLarge ? AstcOutput::Bc7 : AstcOutput::Rgba8);
-        EXPECT_EQ(data.reason,
-                  isLarge ? AstcBc3Reason::TranscodedUnorm : AstcBc3Reason::UnormSmallBlock);
-        EXPECT_EQ(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f.unorm), isLarge);
+        EXPECT_EQ(data.output, AstcOutput::Bc7) << f.w << "x" << f.h;
+        EXPECT_EQ(data.reason, AstcBc3Reason::TranscodedUnorm);
+        EXPECT_TRUE(astcBc3PossibleForFormat(AstcBc3Mode::Bc7, f.unorm));
+        EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::Off, colourTexture(f.unorm)).transcoded());
     }
+}
+
+// The atlases of ModAVD/ModAVD#1066: 4096x4096, 5x5 UNORM, one level, created by ANGLE.
+TEST(AstcBc3Policy, LargeAtlasesWithSmallBlocksAreStoredAsBc7) {
+    auto atlas = colourTexture(VK_FORMAT_ASTC_5x5_UNORM_BLOCK, 4096, 4096);
+    atlas.mipLevels = 1;
+    atlas.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    EXPECT_EQ(decideAstcBc3(kAstcBc3DefaultMode, atlas).output, AstcOutput::Bc7);
+    EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::Off, atlas).transcoded());
 }
 
 TEST(AstcBc3Policy, OnlyZeroTwoAndThreeAreValidExplicitModes) {
@@ -175,6 +177,7 @@ INSTANTIATE_TEST_SUITE_P(
     Modes, AstcBc3ImageRules,
     testing::Values(std::pair{AstcBc3Mode::ColorOnly, VK_FORMAT_ASTC_5x5_SRGB_BLOCK},
                     std::pair{AstcBc3Mode::Bc7, VK_FORMAT_ASTC_5x5_SRGB_BLOCK},
+                    std::pair{AstcBc3Mode::Bc7, VK_FORMAT_ASTC_4x4_UNORM_BLOCK},
                     std::pair{AstcBc3Mode::Bc7, VK_FORMAT_ASTC_8x8_UNORM_BLOCK}));
 
 TEST_P(AstcBc3ImageRules, RequireOrdinary2DSingleLayerSampledImages) {
@@ -225,17 +228,18 @@ TEST_P(AstcBc3ImageRules, RequireOrdinary2DSingleLayerSampledImages) {
     noBc3(image, AstcBc3Reason::Samples);
 }
 
-// The area counts, because that is what one dispatch works through.
+// The area counts, because that is what the shader works through.
 TEST(AstcBc3Policy, Bc7ModeKeepsVeryLargeImagesAsRgba8) {
     const struct {
         uint32_t w, h;
         bool allowed;
     } sizes[] = {
-        {4096, 4096, true},    {8192, 2048, true},  {1024, 16384, true}, {4097, 4096, false},
-        {4096, 4097, false},   {8192, 4096, false}, {8192, 8192, false},
-        {65536, 65536, false},  // 2^32 texels
+        {4096, 4096, true},   {8192, 4096, true},    {8192, 8192, true},
+        {4096, 16384, true},  {8193, 8192, false},   {8192, 8193, false},
+        {16384, 8192, false}, {65536, 65536, false},  // 2^32 texels
     };
-    for (VkFormat format : {VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_FORMAT_ASTC_8x8_UNORM_BLOCK}) {
+    for (VkFormat format : {VK_FORMAT_ASTC_8x8_SRGB_BLOCK, VK_FORMAT_ASTC_8x8_UNORM_BLOCK,
+                            VK_FORMAT_ASTC_5x5_UNORM_BLOCK}) {
         for (const auto& s : sizes) {
             const auto d = decideAstcBc3(AstcBc3Mode::Bc7, colourTexture(format, s.w, s.h));
             EXPECT_EQ(d.output, s.allowed ? AstcOutput::Bc7 : AstcOutput::Rgba8)
@@ -244,8 +248,34 @@ TEST(AstcBc3Policy, Bc7ModeKeepsVeryLargeImagesAsRgba8) {
         }
     }
     // Mode 2 has no such limit.
-    const auto color = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 8192, 8192);
+    const auto color = colourTexture(VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 16384, 16384);
     EXPECT_EQ(decideAstcBc3(AstcBc3Mode::ColorOnly, color).output, AstcOutput::Bc3);
+}
+
+// Every work group of a mip level is dispatched once, in tiles of a limited size.
+TEST(AstcBc3Policy, TilesCoverEveryWorkGroupOnce) {
+    const struct {
+        uint32_t w, h, tiles;
+    } sizes[] = {{1, 1, 1},       {8, 9, 1},       {2048, 2048, 1}, {2049, 2048, 2},
+                 {2048, 2056, 2}, {4096, 4096, 4}, {5000, 2047, 3}, {8192, 8192, 16},
+                 {16384, 4, 8}};
+    for (const auto& s : sizes) {
+        const uint32_t groupsX = (s.w + 7) / 8, groupsY = (s.h + 7) / 8;
+        std::vector<int> count(size_t{groupsX} * groupsY);
+        uint32_t tiles = 0;
+        forEachAstcBcTile(s.w, s.h, [&](uint32_t x, uint32_t y, uint32_t countX, uint32_t countY) {
+            ++tiles;
+            EXPECT_LE(countX * 8, kAstcBcTileSize);
+            EXPECT_LE(countY * 8, kAstcBcTileSize);
+            ASSERT_LE(x + countX, groupsX);
+            ASSERT_LE(y + countY, groupsY);
+            for (uint32_t j = y; j < y + countY; ++j)
+                for (uint32_t i = x; i < x + countX; ++i) ++count[size_t{j} * groupsX + i];
+        });
+        EXPECT_EQ(tiles, s.tiles) << s.w << "x" << s.h;
+        EXPECT_TRUE(std::all_of(count.begin(), count.end(), [](int n) { return n == 1; }))
+            << s.w << "x" << s.h;
+    }
 }
 
 TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
@@ -346,12 +376,12 @@ TEST(AstcBc3Stats, Bc7ModeCountsUnderItsOwnName) {
     AstcBc3StatsEntry data(&s, true, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, AstcBc3Reason::TranscodedUnorm,
                            64);
     AstcBc3StatsEntry kept(&s, false, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
-                           AstcBc3Reason::UnormSmallBlock, 256);
+                           AstcBc3Reason::MultiLayer, 256);
     AstcBc3StatsEntry large(&s, false, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, AstcBc3Reason::TooLarge, 512);
     const auto line = s.summaryLine(AstcBc3Mode::Bc7, "fixed");
     for (const char* part : {"astc-bc3 mode=3 ", " bc7Srgb=1/16 ", " bc7Unorm=1/64 ",
                              " rgba8Srgb=1/512 ", " rgba8Unorm=1/256 ",
-                             "rgba8Why=unormSmallBlock:1/256,tooLarge:1/512 ",
+                             "rgba8Why=layers:1/256,tooLarge:1/512 ",
                              "VK_FORMAT_ASTC_8x8_UNORM_BLOCK=1/64(BC7),0/0(RGBA8)"}) {
         EXPECT_NE(line.find(part), std::string::npos) << part << " in " << line;
     }
